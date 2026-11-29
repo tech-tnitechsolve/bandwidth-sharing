@@ -1053,7 +1053,7 @@ echo -e "  Network : Conntrack=${CONN_COUNT}/${CONN_MAX} | ARP=${ARP_CNT}/${ARP_
 
 echo -e "\n${C_C}--- [3. CPU LOAD & DISK / FILESYSTEM HEALTH] ---${C_0}"
 echo "  CPU Cores: ${CPU_CORES} | Load Avg: $(awk '{print $1, $2, $3}' /proc/loadavg)"
-RO_CHECK=$(grep -w '/' /proc/mounts | awk '{print $4}' | grep -o 'ro' || echo "rw")
+RO_CHECK=$(awk '$2=="/"{split($4,a,","); for(i in a) if(a[i]=="ro") f=1} END{print (f?"ro":"rw")}' /proc/mounts)
 if [[ "$RO_CHECK" == "ro" ]]; then
   echo -e "  Filesystem Write Mode  : ${C_R}READ-ONLY (CRITICAL DISK ERROR!)${C_0}"
   ISSUES_COUNT=$((ISSUES_COUNT+1))
