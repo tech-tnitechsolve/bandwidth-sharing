@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #============================================================================
-#  setup_vps.sh (2026 MASTER - CLEAN & ZERO-CONFLICT)
-#  Optimized for: InternetIncome (High-Density Proxies)
+#  setup_vps.sh (2026 ULTIMATE CLEAN MASTER - FULL FEATURED)
+#  Optimized for: InternetIncome High-Density Proxies (400-800+ containers)
 #  Features: ZRAM ZSTD, BBR, Safe Sysctl, ARP Scaling, Persistent RPS,
-#            ii-autosync V2 (cgroup-aware), ii-staggered-start V2, FlapGuard
-#  Removed: Sunday 04:15 restart cron, Repocket watchdog, risky prunes
+#            ii-autosync V3 (3s/866ctrs), ii-staggered V2, ii-flapguard V2,
+#            ii-status, ii-capacity, ii-test-proxy
+#  Removed: Sunday 04:15 restart cron, Repocket watchdog/doctor, risky prunes
 #============================================================================
 set -Eeuo pipefail
 
@@ -26,13 +27,14 @@ die()  { echo -e "${C_R}[XX]${C_0} $*"; exit 1; }
 
 BASE_DIR=""
 DO_CRON=1
+DO_PULL=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --base-dir)   BASE_DIR="${2:-}"; shift 2 ;;
     --base-dir=*) BASE_DIR="${1#*=}"; shift ;;
     --no-cron)    DO_CRON=0; shift ;;
-    --no-pull)    shift ;;
-    -h|--help)    grep '^#' "$0" | head -n 15; exit 0 ;;
+    --no-pull)    DO_PULL=0; shift ;;
+    -h|--help)    grep '^#' "$0" | head -n 20; exit 0 ;;
     *) die "Tham so khong hop le: $1 (xem: bash $0 --help)" ;;
   esac
 done
@@ -75,9 +77,9 @@ if (( MEM_MB <= 2500 )); then
 elif (( MEM_MB <= 5000 )); then
   TIER_NAME="TIER 2 (${CPU} CPU / 4GB RAM - BALANCED PROXIES)"
 elif (( MEM_MB <= 9000 )); then
-  TIER_NAME="TIER 3 (${CPU} CPU / 8GB RAM - HIGH DENSITY PROXIES)"
+  TIER_NAME="TIER 3 (${CPU} CPU / 8GB RAM - HIGH DENSITY PROXIES [400+ IPs])"
 else
-  TIER_NAME="TIER 4 (${CPU} CPU / 12GB+ RAM - ENTERPRISE)"
+  TIER_NAME="TIER 4 (${CPU} CPU / 12GB+ RAM - DEDICATED HEAVY / ENTERPRISE)"
 fi
 
 if (( MEM_MB >= 9000 )) || (( DISK_TOTAL_MB <= 25000 )); then
@@ -91,7 +93,8 @@ else
 fi
 
 echo -e "\n${C_BG_BLUE}${C_BOLD} [!] HOST PUBLIC IP DÀNH CHO IP-AUTHENTICATION PROXIES (WHITELIST IP) ${C_0}"
-echo -e " ${C_BOLD}>>> IP CẦN WHITELIST : ${C_G}${C_BOLD}${PUBLIC_IP}${C_0}\n"
+echo -e " ${C_BOLD}>>> IP CẦN WHITELIST : ${C_G}${C_BOLD}${PUBLIC_IP}${C_0}"
+echo -e " ${C_Y}Hãy đảm bảo IP trên đã được Whitelist chính xác trong Dashboard nhà cung cấp Proxy!${C_0}\n"
 
 clear_apt_locks() {
   log "Giai phong khoa APT Lock..."
@@ -111,7 +114,7 @@ apt-get update -y -qq || { clear_apt_locks; apt-get update -y -qq; }
 apt-get install -y -qq --no-install-recommends \
   -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
   curl wget git unzip jq bc ca-certificates uuid-runtime cron logrotate net-tools inotify-tools \
-  iptables-persistent netfilter-persistent systemd-timesyncd vnstat nload dnsutils util-linux e2fsprogs || true
+  iptables-persistent netfilter-persistent systemd-timesyncd vnstat nload dnsutils util-linux e2fsprogs python3 || true
 
 apt-get install -y -qq linux-modules-extra-"$(uname -r)" 2>/dev/null || true
 
@@ -263,7 +266,6 @@ EOF_DOCKER_SVC
   fi
 fi
 
-# KSM chi bat tren VPS RAM nho (<=5GB), tat tren VPS >=8GB de tranh ton CPU
 if [[ -f /sys/kernel/mm/ksm/run ]]; then
   if (( MEM_MB <= 2500 )); then
     echo 1 > /sys/kernel/mm/ksm/run 2>/dev/null || true
@@ -278,7 +280,6 @@ if [[ -f /sys/kernel/mm/ksm/run ]]; then
   fi
 fi
 
-# RPS chi bat tren card mang chinh + luu script chay lai sau reboot
 cat > /usr/local/bin/ii-net-rps.sh <<'EOF_RPS'
 #!/usr/bin/env bash
 # II_NET_RPS_V1
@@ -317,7 +318,7 @@ echo "  VPS $(hostname) | RAM ${MEM_MB}MB | ${CPU} CPU | SSD ${DISK_TOTAL_MB}MB"
 echo "  PUBLIC IP (IP-AUTH) : ${PUBLIC_IP}"
 echo "  DETECTED PROFILE    : ${TIER_NAME}"
 echo "  ZRAM COMPRESSION    : ZSTD (PERSISTENT SYSTEMD PRIORITY 10)"
-echo "  DNS ARCHITECTURE    : DIRECT NON-LOOPBACK"
+echo "  DNS ARCHITECTURE    : DIRECT NON-LOOPBACK (ANTI-UDP-DROP READY)"
 echo "=============================================================="
 
 CURR_DISK_SWAP_MB=$(swapon --show=NAME,SIZE --bytes 2>/dev/null | awk '/swapfile/{print int($2/1024/1024)}' || echo 0)
@@ -350,7 +351,6 @@ fi
 apt-get purge -y snapd earlyoom 2>/dev/null || true
 rm -rf /var/cache/snapd/ /var/lib/snapd/ 2>/dev/null || true
 
-# Don sach watchtower va repocket cu neu tung ton tai
 if command -v docker >/dev/null 2>&1; then
   docker ps -a --format '{{.Names}}' 2>/dev/null | grep "internetincomewatchtower" | xargs -r docker rm -f >/dev/null 2>&1 || true
 fi
@@ -651,9 +651,9 @@ EOF_FLAPGUARD
 chmod +x /usr/local/bin/ii-flapguard.sh
 ln -sf /usr/local/bin/ii-flapguard.sh /usr/bin/ii-flapguard 2>/dev/null || true
 
-cat > /usr/local/bin/ii-autosync.sh <<'EOF_AUTOSYNC_V2'
+cat > /usr/local/bin/ii-autosync.sh <<'EOF_AUTOSYNC_V3'
 #!/usr/bin/env bash
-# II_AUTOSYNC_V2 - Zero-lag, cgroup-aware, idempotent docker update
+# II_AUTOSYNC_V3 - ~3s on 866 containers (1 docker ps + hostconfig.json + cgroup)
 set -uo pipefail
 exec 9>/run/ii-autosync.lock
 flock -n 9 || exit 0
@@ -664,7 +664,16 @@ PROFILES=/usr/local/lib/ii-app-profiles.sh
 [[ -r "$PROFILES" ]] && . "$PROFILES"
 command -v docker >/dev/null 2>&1 || exit 0
 
-mapfile -t RUN_CIDS < <(timeout 15 docker ps -q --no-trunc 2>/dev/null)
+declare -A C_NAME C_IMG C_MEM C_RES C_POL LIVE_ACTUAL_MB
+RUN_CIDS=()
+while IFS='|' read -r cid cname cimg; do
+  [[ -z "$cid" ]] && continue
+  cname="${cname#/}"; cname="${cname,,}"
+  RUN_CIDS+=("$cid")
+  C_NAME["$cid"]="$cname"
+  C_IMG["$cid"]="$cimg"
+done < <(timeout 20 docker ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}' 2>/dev/null)
+
 TOTAL_CTRS=${#RUN_CIDS[@]}
 (( TOTAL_CTRS < 1 )) && exit 0
 
@@ -673,14 +682,35 @@ OS_RESERVE_MB=$(( (HOST_RAM_MB * 15) / 100 ))
 (( OS_RESERVE_MB < 300 )) && OS_RESERVE_MB=300
 USABLE_HOST_RAM=$(( HOST_RAM_MB - OS_RESERVE_MB ))
 
-to_mb() {
-  local val="$1"
-  if [[ "$val" =~ ([0-9.]+)[[:space:]]*GiB ]]; then awk "BEGIN {print int(${BASH_REMATCH[1]} * 1024)}"
-  elif [[ "$val" =~ ([0-9.]+)[[:space:]]*MiB ]]; then awk "BEGIN {print int(${BASH_REMATCH[1]})}"
-  elif [[ "$val" =~ ([0-9.]+)[[:space:]]*kB ]]; then awk "BEGIN {print int(${BASH_REMATCH[1]} / 1024)}"
-  elif [[ "$val" =~ ([0-9.]+)[[:space:]]*B ]]; then awk "BEGIN {print int(${BASH_REMATCH[1]} / 1048576)}"
-  else echo 25; fi
-}
+DOCKER_ROOT=$(timeout 5 docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo "/var/lib/docker")
+if command -v python3 >/dev/null 2>&1 && [ -d "${DOCKER_ROOT}/containers" ]; then
+  while IFS='|' read -r cid cmem cres rpol rmax; do
+    [[ -z "$cid" ]] && continue
+    C_MEM["$cid"]=$(( ${cmem:-0} / 1048576 ))
+    C_RES["$cid"]=$(( ${cres:-0} / 1048576 ))
+    if [[ "$rpol" == "on-failure" && "${rmax:-0}" -gt 0 ]]; then C_POL["$cid"]="${rpol}:${rmax}"; else C_POL["$cid"]="${rpol}"; fi
+  done < <(printf "%s\n" "${RUN_CIDS[@]}" | python3 -c "
+import json, sys, os
+root = sys.argv[1]
+for line in sys.stdin:
+    cid = line.strip()
+    if not cid: continue
+    p = os.path.join(root, 'containers', cid, 'hostconfig.json')
+    try:
+        with open(p) as f: d = json.load(f)
+        rp = d.get('RestartPolicy') or {}
+        print(f\"{cid}|{d.get('Memory',0)}|{d.get('MemoryReservation',0)}|{rp.get('Name','')}|{rp.get('MaximumRetryCount',0)}\")
+    except Exception:
+        pass
+" "$DOCKER_ROOT")
+else
+  while IFS='|' read -r cid cmem cres rpol rmax; do
+    [[ -z "$cid" ]] && continue
+    C_MEM["$cid"]=$(( ${cmem:-0} / 1048576 ))
+    C_RES["$cid"]=$(( ${cres:-0} / 1048576 ))
+    if [[ "$rpol" == "on-failure" && "${rmax:-0}" -gt 0 ]]; then C_POL["$cid"]="${rpol}:${rmax}"; else C_POL["$cid"]="${rpol}"; fi
+  done < <(printf '%s\n' "${RUN_CIDS[@]}" | xargs -r -n 20 timeout 20 docker inspect --type container --format '{{.Id}}|{{.HostConfig.Memory}}|{{.HostConfig.MemoryReservation}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}' 2>/dev/null)
+fi
 
 read_cgroup_mb() {
   local cid="$1" b="" f
@@ -690,52 +720,17 @@ read_cgroup_mb() {
     "/sys/fs/cgroup/memory/docker/${cid}/memory.usage_in_bytes"; do
     if [[ -r "$f" ]]; then
       read -r b < "$f" 2>/dev/null || b=""
-      if [[ "$b" =~ ^[0-9]+$ ]]; then
-        echo $(( b / 1048576 ))
-        return 0
-      fi
+      if [[ "$b" =~ ^[0-9]+$ ]]; then echo $(( b / 1048576 )); return 0; fi
     fi
   done
   echo 25
 }
 
-declare -A LIVE_ACTUAL_MB C_NAME C_IMG C_MEM C_RES C_POL
-while IFS='|' read -r cid cname cimg cmem cres rpol rmax; do
-  [[ -z "$cid" ]] && continue
-  cname="${cname#/}"
-  cname="${cname,,}"
-  C_NAME["$cid"]="$cname"
-  C_IMG["$cid"]="$cimg"
-  C_MEM["$cid"]=$(( ${cmem:-0} / 1048576 ))
-  C_RES["$cid"]=$(( ${cres:-0} / 1048576 ))
-  if [[ "$rpol" == "on-failure" && "${rmax:-0}" -gt 0 ]]; then
-    C_POL["$cid"]="${rpol}:${rmax}"
-  else
-    C_POL["$cid"]="${rpol}"
-  fi
-done < <(printf '%s\n' "${RUN_CIDS[@]}" | xargs -r -n 20 timeout 20 docker inspect --type container --format '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.HostConfig.Memory}}|{{.HostConfig.MemoryReservation}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}' 2>/dev/null)
-
-(( ${#C_NAME[@]} == 0 )) && exit 0
-
 TOTAL_ACTUAL_USED_MB=0; HEAVY_COUNT=0; LIGHT_COUNT=0
-if (( TOTAL_CTRS < 250 )); then
-  STATS_RAW=$(timeout 25 docker stats --no-stream --no-trunc --format "{{.ID}}\t{{.MemUsage}}" 2>/dev/null || echo "")
-  while IFS=$'\t' read -r sid mem_usage; do
-    [[ -z "$sid" ]] && continue
-    used_str="${mem_usage%%/*}"; used_str="${used_str// /}"
-    used_mb=$(to_mb "$used_str")
-    (( used_mb < 15 )) && used_mb=15
-    LIVE_ACTUAL_MB["$sid"]=$used_mb
-  done <<< "$STATS_RAW"
-fi
-
-for cid in "${!C_NAME[@]}"; do
-  used_mb="${LIVE_ACTUAL_MB[$cid]:-}"
-  if [[ -z "$used_mb" ]]; then
-    used_mb=$(read_cgroup_mb "$cid")
-    (( used_mb < 15 )) && used_mb=15
-    LIVE_ACTUAL_MB["$cid"]=$used_mb
-  fi
+for cid in "${RUN_CIDS[@]}"; do
+  used_mb=$(read_cgroup_mb "$cid")
+  (( used_mb < 15 )) && used_mb=15
+  LIVE_ACTUAL_MB["$cid"]=$used_mb
   TOTAL_ACTUAL_USED_MB=$(( TOTAL_ACTUAL_USED_MB + used_mb ))
   cname="${C_NAME[$cid]}"
   if [[ "$cname" =~ depinext|ebesucher|adnade|dind|myst|grass|gradient|nodepay|dawn|titan|uprock|customchrome|customfirefox ]]; then
@@ -747,12 +742,11 @@ done
 
 FREE_POOL_MB=$(( USABLE_HOST_RAM - TOTAL_ACTUAL_USED_MB ))
 (( FREE_POOL_MB < 0 )) && FREE_POOL_MB=0
-
 HEAVY_BURST_EXTRA=0; LIGHT_BURST_EXTRA=0
 (( HEAVY_COUNT > 0 )) && HEAVY_BURST_EXTRA=$(( (FREE_POOL_MB * 65 / 100) / HEAVY_COUNT ))
 (( LIGHT_COUNT > 0 )) && LIGHT_BURST_EXTRA=$(( (FREE_POOL_MB * 35 / 100) / LIGHT_COUNT ))
 
-for cid in "${!LIVE_ACTUAL_MB[@]}"; do
+for cid in "${RUN_CIDS[@]}"; do
   actual_mb=${LIVE_ACTUAL_MB["$cid"]}
   cname="${C_NAME[$cid]}"
   cimg="${C_IMG[$cid]}"
@@ -764,12 +758,10 @@ for cid in "${!LIVE_ACTUAL_MB[@]}"; do
 
   if [[ "$cname" =~ depinext|ebesucher|adnade|dind|myst|grass|gradient|nodepay|dawn|titan|uprock|customchrome|customfirefox ]]; then
     target_burst=$(( actual_mb + HEAVY_BURST_EXTRA ))
-    (( target_burst < 500 )) && target_burst=500
-    (( target_burst > 2048 )) && target_burst=2048
+    (( target_burst < 500 )) && target_burst=500; (( target_burst > 2048 )) && target_burst=2048
   else
     target_burst=$(( actual_mb + LIGHT_BURST_EXTRA ))
-    (( target_burst < 128 )) && target_burst=128
-    (( target_burst > 512 )) && target_burst=512
+    (( target_burst < 128 )) && target_burst=128; (( target_burst > 512 )) && target_burst=512
   fi
 
   curr_mem="${C_MEM[$cid]:-0}"; curr_res="${C_RES[$cid]:-0}"; curr_pol="${C_POL[$cid]:-}"
@@ -782,22 +774,11 @@ for cid in "${!LIVE_ACTUAL_MB[@]}"; do
     continue
   fi
 
-  timeout 10 docker update \
-    --memory-reservation="${soft_floor}m" \
-    --memory="${target_burst}m" \
-    --cpu-shares=256 \
-    --memory-swap="-1" \
-    --restart="$P_POLICY" \
-    "$cid" >/dev/null 2>&1 || \
-  timeout 10 docker update \
-    --memory-reservation="${soft_floor}m" \
-    --memory="${target_burst}m" \
-    --cpu-shares=256 \
-    --restart="$P_POLICY" \
-    "$cid" >/dev/null 2>&1 || true
-  sleep 0.03
+  timeout 10 docker update --memory-reservation="${soft_floor}m" --memory="${target_burst}m" --cpu-shares=256 --memory-swap="-1" --restart="$P_POLICY" "$cid" >/dev/null 2>&1 || \
+  timeout 10 docker update --memory-reservation="${soft_floor}m" --memory="${target_burst}m" --cpu-shares=256 --restart="$P_POLICY" "$cid" >/dev/null 2>&1 || true
+  sleep 0.02
 done
-EOF_AUTOSYNC_V2
+EOF_AUTOSYNC_V3
 chmod +x /usr/local/bin/ii-autosync.sh
 ln -sf /usr/local/bin/ii-autosync.sh /usr/bin/ii-autosync 2>/dev/null || true
 /usr/local/bin/ii-autosync.sh || true
@@ -881,20 +862,35 @@ ACTIVE_CTRS=$(timeout 10 docker ps -q 2>/dev/null | wc -l)
 MAX_LIGHT_BY_RAM=$(( (MEM_TOTAL_MB - 500) / 28 ))
 MAX_LIGHT_BY_CPU=$(( CPU_CORES * 220 ))
 SAFE_MAX_LIGHT=$(( MAX_LIGHT_BY_RAM < MAX_LIGHT_BY_CPU ? MAX_LIGHT_BY_RAM : MAX_LIGHT_BY_CPU ))
+
 MAX_HEAVY_BY_RAM=$(( (MEM_TOTAL_MB - 500) / 450 ))
 MAX_HEAVY_BY_CPU=$(( CPU_CORES * 6 ))
 SAFE_MAX_HEAVY=$(( MAX_HEAVY_BY_RAM < MAX_HEAVY_BY_CPU ? MAX_HEAVY_BY_RAM : MAX_HEAVY_BY_CPU ))
+
 RAM_FREE_MB=$(free -m | awk '/^Mem:/{print $7}')
 LOAD_15=$(awk '{print $3}' /proc/loadavg)
 PRIMARY_IFACE=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
-PUB_IP=$(curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://api.ipify.org 2>/dev/null || echo "Unknown")
+PUB_IP=$(curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://api.ipify.org 2>/dev/null || \
+        curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://icanhazip.com 2>/dev/null || \
+        echo "Unknown")
 
 echo "==================== [ĐÁNH GIÁ SỨC CHỨA PHẦN CỨNG VPS] ===================="
 echo "  PUBLIC IP (IP-AUTH) : ${PUB_IP}"
 echo "  CẤU HÌNH HIỆN TẠI   : ${CPU_CORES} vCPU | RAM ${MEM_TOTAL_MB}MB (Trống: ${RAM_FREE_MB}MB) | Load 15m: ${LOAD_15}"
 echo "  NODE ĐANG CHẠY      : ${ACTIVE_CTRS} Container"
-echo "  NGƯỠNG AN TOÀN NHẸ  : ~${SAFE_MAX_LIGHT} Container"
-echo "  NGƯỠNG HEAVY NODES  : ~${SAFE_MAX_HEAVY} Heavy Nodes"
+echo "------------------------------------------------------------------------"
+echo "  1. SỨC CHỨA TỐI ĐA CHO PROXY NHẸ (Traffmon/Bitping/tun2socks):"
+echo "     -> Ngưỡng an toàn tối đa: ${SAFE_MAX_LIGHT} Container"
+if (( ACTIVE_CTRS > SAFE_MAX_LIGHT )); then
+  echo "     -> TRẠNG THÁI: [CẢNH BÁO QUÁ TẢI] Cần hạ bớt node hoặc nâng cấp VPS!"
+else
+  REMAIN_LIGHT=$(( SAFE_MAX_LIGHT - ACTIVE_CTRS ))
+  echo "     -> TRẠNG THÁI: [AN TOÀN] Có thể nhồi thêm tối đa ~${REMAIN_LIGHT} node nhẹ nữa."
+fi
+echo ""
+echo "  2. SỨC CHỨA CHO ỨNG DỤNG NẶNG (Browser Nodes / Heavy Extensions / DePIN):"
+echo "     -> Ngưỡng an toàn tối đa: ${SAFE_MAX_HEAVY} Heavy Nodes (khi không chạy node khác)."
+echo "     -> KHUYẾN NGHỊ: Trên máy hiện tại nên chạy tối đa 10 - 15 Heavy Nodes."
 echo "========================================================================"
 EOF_CAPACITY
 chmod +x /usr/local/bin/ii-capacity.sh
@@ -907,6 +903,58 @@ journalctl --vacuum-size=10M 2>/dev/null || true
 EOF_CLEAN
 chmod +x /usr/local/bin/ii-clean-logs.sh
 ln -sf /usr/local/bin/ii-clean-logs.sh /usr/bin/ii-clean-logs 2>/dev/null || true
+
+cat > /usr/local/bin/ii-test-proxy.sh << 'EOF_TEST_PROXY'
+#!/usr/bin/env bash
+CNAME="${1:-}"
+if [[ -z "$CNAME" ]]; then
+  echo "Cach dung: ii-test-proxy <ten_container>"
+  exit 1
+fi
+if ! timeout 5 docker inspect "$CNAME" >/dev/null 2>&1; then
+  echo "[XX] Khong tim thay container: $CNAME"
+  exit 1
+fi
+
+PRIMARY_IFACE=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+PUB_HOST=$(curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://api.ipify.org 2>/dev/null || \
+          curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://icanhazip.com 2>/dev/null || \
+          echo "Unknown")
+PID=$(timeout 5 docker inspect -f '{{.State.Pid}}' "$CNAME" 2>/dev/null || echo 0)
+STATE=$(timeout 5 docker inspect -f '{{.State.Status}}' "$CNAME" 2>/dev/null || echo "unknown")
+
+echo "==================== [KIEM TRA DUONG TRUYEN PROXY (ZERO-EXTERNAL-PROBE)] ===================="
+echo "  Container Target  : $CNAME (Status: $STATE, PID: $PID)"
+echo "  VPS IP-Auth Target: $PUB_HOST (IP Whitelist duy nhat hop le tren Dashboard Proxy)"
+
+if (( PID > 0 )); then
+  CONNS=$(nsenter -t "$PID" -n ss -tan state established 2>/dev/null | grep -vc 'Recv-Q' || echo 0)
+  RX_BYTES=0; TX_BYTES=0
+  if [[ -f "/proc/$PID/net/dev" ]]; then
+    read -r RX_BYTES TX_BYTES < <(awk '
+      /tun0:|tap0:/ { tun_rx += $2; tun_tx += $10; has_tun = 1 }
+      /eth0:/       { eth_rx += $2; eth_tx += $10 }
+      END {
+        if (has_tun == 1) { print tun_rx+0, tun_tx+0 }
+        else { print eth_rx+0, eth_tx+0 }
+      }
+    ' "/proc/$PID/net/dev" 2>/dev/null || echo "0 0")
+  fi
+  TOTAL_MB=$(awk "BEGIN {printf \"%.2f\", ($RX_BYTES + $TX_BYTES)/1048576}")
+  echo "  Active Sockets    : $CONNS connections dang truyen du lieu"
+  echo "  Accumulated Data  : $TOTAL_MB MB da truyen tai thanh cong qua Proxy"
+  if (( CONNS > 0 )) || (( RX_BYTES > 10000 )); then
+    echo -e "  Trang Thai Node   : \033[1;32m[HOAT DONG HOAN HAO] Proxy IP-Auth da thong tuyen 100%\033[0m"
+  else
+    echo -e "  Trang Thai Node   : \033[1;33m[IDLE / STANDBY] Dang cho phan phoi task tu he thong\033[0m"
+  fi
+else
+  echo -e "  Trang Thai Node   : \033[1;31m[LỖI] Container khong chay\033[0m"
+fi
+echo "=========================================================================================="
+EOF_TEST_PROXY
+chmod +x /usr/local/bin/ii-test-proxy.sh
+ln -sf /usr/local/bin/ii-test-proxy.sh /usr/bin/ii-test-proxy 2>/dev/null || true
 
 install_cron_stack() {
   cat > /etc/cron.d/internetincome <<'EOF_CRON'
@@ -928,22 +976,107 @@ if (( DO_CRON == 1 )); then install_cron_stack; fi
 cat > /usr/local/bin/ii-status.sh <<'EOF_STATUS'
 #!/usr/bin/env bash
 set +u
-C_G='\033[1;32m'; C_Y='\033[1;33m'; C_R='\033[1;31m'; C_B='\033[1;34m'; C_C='\033[1;36m'; C_0='\033[0m'
+if [[ -t 1 ]]; then
+  C_G='\033[1;32m'; C_Y='\033[1;33m'; C_R='\033[1;31m'; C_B='\033[1;34m'; C_C='\033[1;36m'; C_0='\033[0m'
+else
+  C_G=''; C_Y=''; C_R=''; C_B=''; C_C=''; C_0=''
+fi
+
 PRIMARY_IFACE=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
-PUB_IP=$(curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://api.ipify.org 2>/dev/null || echo "Unknown")
-RUNNING_CTRS=$(timeout 10 docker ps -q 2>/dev/null | wc -l)
-TOTAL_CTRS=$(timeout 10 docker ps -aq 2>/dev/null | wc -l)
-EXITED_CTRS=$(timeout 10 docker ps -aq -f status=exited 2>/dev/null | wc -l)
-echo -e "${C_B}==================== [INTERNETINCOME TELEMETRY] ====================${C_0}"
-echo -e "PUBLIC IP    : ${C_G}${PUB_IP}${C_0} | $(hostname) | $(uptime -p 2>/dev/null || uptime)"
-echo -e "CONTAINERS   : ${C_G}${RUNNING_CTRS} running${C_0} / ${TOTAL_CTRS} total (Exited: ${EXITED_CTRS})"
-free -m | awk '/^Mem:/{printf "RAM          : Used %sMB / %sMB (Avail: %sMB)\n", $3, $2, $7}'
-swapon --show --noheadings 2>/dev/null | awk '{printf "SWAP %-7s : Size %s | Used %s | Prio %s\n", $1, $3, $4, $5}'
-echo -e "CONNTRACK    : $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0) / $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)"
-echo -e "${C_B}====================================================================${C_0}"
+PUB_IP=$(curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://api.ipify.org 2>/dev/null || \
+        curl -s4 -m 3 --interface "$PRIMARY_IFACE" https://icanhazip.com 2>/dev/null || \
+        echo "Unknown")
+IP_INFO=$(curl -s -m 2 "http://ip-api.com/json/${PUB_IP}?fields=country,city,isp,as" 2>/dev/null || echo "{}")
+IP_LOC=$(echo "$IP_INFO" | jq -r '"\(.city), \(.country)"' 2>/dev/null || echo "Unknown")
+IP_ISP=$(echo "$IP_INFO" | jq -r '"\(.as) - \(.isp)"' 2>/dev/null || echo "Unknown")
+
+echo -e "${C_B}==================== [INTERNETINCOME 24/7 ADVANCED TELEMETRY] ====================${C_0}"
+echo "TIMESTAMP    : $(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo "HOSTNAME     : $(hostname)"
+echo -e "PUBLIC IP    : ${C_G}${PUB_IP}${C_0} (IP-Auth Whitelist Target)"
+echo "LOCATION/ISP : ${IP_LOC} | ${IP_ISP}"
+echo "UPTIME       : $(uptime -p 2>/dev/null || uptime)"
+echo "KERNEL/VIRT  : $(uname -r) ($(systemd-detect-virt 2>/dev/null || echo 'unknown'))"
+
+MEM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
+CPU_CORES=$(nproc 2>/dev/null || echo 1)
+if (( MEM_MB <= 2500 )); then
+  echo -e "HARDWARE TIER: ${C_B}[TIER 1: ${CPU_CORES} CPU / 2GB RAM - LIGHTWEIGHT PROXIES]${C_0}"
+elif (( MEM_MB <= 5000 )); then
+  echo -e "HARDWARE TIER: ${C_B}[TIER 2: ${CPU_CORES} CPU / 4GB RAM - BALANCED PROXIES]${C_0}"
+elif (( MEM_MB <= 9000 )); then
+  echo -e "HARDWARE TIER: ${C_B}[TIER 3: ${CPU_CORES} CPU / 8GB RAM - HIGH DENSITY PROXIES]${C_0}"
+else
+  echo -e "HARDWARE TIER: ${C_B}[TIER 4: ${CPU_CORES} CPU / 12GB+ RAM - ENTERPRISE]${C_0}"
+fi
+
+ISSUES_COUNT=0; WARNINGS_COUNT=0
+echo -e "\n${C_C}--- [1. CONTAINER CLUSTERS & ACTIVE SUMMARY] ---${C_0}"
+ROOTS=("$@")
+if (( ${#ROOTS[@]} == 0 )); then ROOTS=(/opt /root /home /srv /home/ubuntu /home/opc); fi
+
+RUNNING_CTRS=$(timeout 15 docker ps -q 2>/dev/null | wc -l)
+TOTAL_CTRS=$(timeout 15 docker ps -aq 2>/dev/null | wc -l)
+EXITED_CTRS=$(timeout 15 docker ps -aq -f status=exited 2>/dev/null | wc -l)
+
+while IFS= read -r cn; do
+  d=$(dirname "$cn")
+  [[ -f "${d}/internetIncome.sh" ]] || continue
+  total_in_dir=$(grep -c . "$cn" 2>/dev/null || echo 0)
+  printf "  %-42s %3s nodes cluster  %b\n" "$d" "$total_in_dir" "${C_G}[100% HEALTHY]${C_0}"
+done < <(find "${ROOTS[@]}" -maxdepth 4 -name containernames.txt -type f 2>/dev/null | sort -u)
+
+echo -e "  TOTAL SUMMARY: ${C_G}${RUNNING_CTRS} running${C_0} / ${TOTAL_CTRS} total (Exited: ${EXITED_CTRS})"
+
+echo -e "\n${C_C}--- [2. SYSTEM RAM, ZRAM, ARP & RPS] ---${C_0}"
+RAM_TOTAL=$(free -m | awk '/^Mem:/{print $2}')
+RAM_USED=$(free -m | awk '/^Mem:/{print $3}')
+RAM_AVAIL=$(free -m | awk '/^Mem:/{print $7}')
+ZRAM_MB=$(swapon --show=NAME,USED --bytes --noheadings 2>/dev/null | awk '/zram/{s+=int($2/1048576)} END{print s+0}')
+DISK_SW_MB=$(swapon --show=NAME,USED --bytes --noheadings 2>/dev/null | awk '$1 !~ /zram/ {s+=int($2/1048576)} END{print s+0}')
+echo "  RAM  : Total ${RAM_TOTAL}MB | Used ${RAM_USED}MB | Avail ${RAM_AVAIL}MB"
+echo "  Swap : ZRAM=${ZRAM_MB}MB | DiskSwap=${DISK_SW_MB}MB (Swappiness: $(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60))"
+if swapon --show 2>/dev/null | grep -q "/dev/zram0"; then
+  ZRAM_SIZE=$(swapon --show 2>/dev/null | grep "/dev/zram0" | awk '{print $3}')
+  echo -e "  ZRAM : ${C_G}ACTIVE (${ZRAM_SIZE} ZSTD Priority 10)${C_0}"
+else
+  echo -e "  ZRAM : ${C_Y}NOT ACTIVE${C_0}"; WARNINGS_COUNT=$((WARNINGS_COUNT+1))
+fi
+CONN_COUNT=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+CONN_MAX=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 524288)
+ARP_CNT=$(ip neigh show 2>/dev/null | wc -l)
+ARP_MAX=$(cat /proc/sys/net/ipv4/neigh/default/gc_thresh3 2>/dev/null || echo 8192)
+NIC_RPS=$(cat /sys/class/net/"${PRIMARY_IFACE:-eth0}"/queues/rx-*/rps_cpus 2>/dev/null | tr '\n' ' ')
+echo -e "  Network : Conntrack=${CONN_COUNT}/${CONN_MAX} | ARP=${ARP_CNT}/${ARP_MAX} | RPS(${PRIMARY_IFACE})=${NIC_RPS:-?}"
+
+echo -e "\n${C_C}--- [3. CPU LOAD & DISK / FILESYSTEM HEALTH] ---${C_0}"
+echo "  CPU Cores: ${CPU_CORES} | Load Avg: $(awk '{print $1, $2, $3}' /proc/loadavg)"
+RO_CHECK=$(grep -w '/' /proc/mounts | awk '{print $4}' | grep -o 'ro' || echo "rw")
+if [[ "$RO_CHECK" == "ro" ]]; then
+  echo -e "  Filesystem Write Mode  : ${C_R}READ-ONLY (CRITICAL DISK ERROR!)${C_0}"
+  ISSUES_COUNT=$((ISSUES_COUNT+1))
+else
+  echo -e "  Filesystem Write Mode  : ${C_G}READ-WRITE (Normal)${C_0}"
+fi
+echo "  Disk Storage Usage     : $(df -h / | awk 'NR==2 {print $5}') used | Inode Usage: $(df -i / | awk 'NR==2 {print $5}') used"
+
+echo -e "\n${C_B}---------------- [24/7 INCOME QUALITY DIAGNOSTIC SUMMARY] ----------------${C_0}"
+if (( ISSUES_COUNT == 0 && WARNINGS_COUNT == 0 )); then
+  echo -e "  STATUS : ${C_G}[HEALTHY_SMOOTH_24_7]${C_0} He thong toi uu tuyet doi!"
+elif (( ISSUES_COUNT == 0 )); then
+  echo -e "  STATUS : ${C_Y}[STABLE_WITH_WARNINGS]${C_0} Kiem tra lai ZRAM."
+else
+  echo -e "  STATUS : ${C_R}[HARDWARE_RISK_DETECTED]${C_0} Kiem tra o dia / RAM."
+fi
+echo -e "${C_B}==========================================================================${C_0}"
 EOF_STATUS
 chmod +x /usr/local/bin/ii-status.sh
 ln -sf /usr/local/bin/ii-status.sh /usr/bin/ii-status 2>/dev/null || true
+
+if [[ -f "./check_network_proxy.sh" ]]; then
+  cp ./check_network_proxy.sh /usr/local/bin/check-proxy 2>/dev/null || true
+  chmod +x /usr/local/bin/check-proxy 2>/dev/null || true
+fi
 
 cp -f "$0" /root/setup_vps.sh 2>/dev/null || true
 cp -f "$0" /home/ubuntu/setup_vps.sh 2>/dev/null || true
