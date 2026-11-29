@@ -1,8 +1,4 @@
 # Fix lỗi tồn đọng của source setup_vps và internetincome.sh
-
-```
-# Fix lỗi tồn đọng của source setup_vps và internetincome.sh
-
 ```
 sudo bash <<'II_MASTER_FIX_CHECK'
 set +u
@@ -456,5 +452,4 @@ echo -e "  Containers : ${G}${c_run}/${c_tot} running${N} (Loi/Exited: ${c_bad} 
 echo -e "  TUN Socket : ${G}${tun_ok} ESTAB${N} | ${Y}${tun_zero} 0_ESTAB${N}"
 (( ${#IDLE_FOLDERS[@]} > 0 )) && printf '    - %s\n' "${IDLE_FOLDERS[@]}"
 II_MASTER_FIX_CHECK
-```
 ```
