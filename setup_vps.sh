@@ -683,6 +683,7 @@ OS_RESERVE_MB=$(( (HOST_RAM_MB * 15) / 100 ))
 USABLE_HOST_RAM=$(( HOST_RAM_MB - OS_RESERVE_MB ))
 
 DOCKER_ROOT=$(timeout 5 docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo "/var/lib/docker")
+DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
 if command -v python3 >/dev/null 2>&1 && [ -d "${DOCKER_ROOT}/containers" ]; then
   while IFS='|' read -r cid cmem cres rpol rmax; do
     [[ -z "$cid" ]] && continue
@@ -699,7 +700,7 @@ for line in sys.stdin:
     try:
         with open(p) as f: d = json.load(f)
         rp = d.get('RestartPolicy') or {}
-        print(f\"{cid}|{d.get('Memory',0)}|{d.get('MemoryReservation',0)}|{rp.get('Name','')}|{rp.get('MaximumRetryCount',0)}\")
+        print(f\"{cid}|{d.get('Memory') or 0}|{d.get('MemoryReservation') or 0}|{rp.get('Name') or ''}|{rp.get('MaximumRetryCount') or 0}\")
     except Exception:
         pass
 " "$DOCKER_ROOT")
@@ -975,6 +976,7 @@ if (( DO_CRON == 1 )); then install_cron_stack; fi
 
 cat > /usr/local/bin/ii-status.sh <<'EOF_STATUS'
 #!/usr/bin/env bash
+# II_TOOLS_V2
 set +u
 if [[ -t 1 ]]; then
   C_G='\033[1;32m'; C_Y='\033[1;33m'; C_R='\033[1;31m'; C_B='\033[1;34m'; C_C='\033[1;36m'; C_0='\033[0m'
