@@ -1,6 +1,9 @@
 # Fix lỗi tồn đọng của source setup_vps và internetincome.sh
 
 ```
+# Fix lỗi tồn đọng của source setup_vps và internetincome.sh
+
+```
 sudo bash <<'II_MASTER_FIX_CHECK'
 set +u
 renice -n 19 -p $$ >/dev/null 2>&1 || true
@@ -267,21 +270,29 @@ EOF_FLAPGUARD
   echo -e "  ${G}[FIXED]${N} Da nang cap ii-flapguard.sh len V2"
 fi
 
-# 1.6 Dong bo bo lenh CLI (ii-status, ii-capacity, ii-test-proxy) co timeout chong treo (khong lap timeout kep)
-if [ -f /usr/local/bin/ii-status.sh ] && ! grep -q "II_TOOLS_V2" /usr/local/bin/ii-status.sh; then
-  sed -i '1a # II_TOOLS_V2' /usr/local/bin/ii-status.sh
-  grep -q "timeout 15 docker ps" /usr/local/bin/ii-status.sh || \
-    sed -i 's/\bdocker ps -q/timeout 15 docker ps -q/g; s/\bdocker ps -aq/timeout 15 docker ps -aq/g; s/|| echo 100/|| echo 60/' /usr/local/bin/ii-status.sh
-  if [ -f /usr/local/bin/ii-capacity.sh ] && ! grep -q "timeout 10 docker ps" /usr/local/bin/ii-capacity.sh; then
-    sed -i 's/\bdocker ps -q/timeout 10 docker ps -q/g' /usr/local/bin/ii-capacity.sh
+# 1.6 Dong bo bo lenh CLI (ii-status, ii-capacity, ii-test-proxy) + fix loi grep -o 'ro'
+tools_chg=0
+if [ -f /usr/local/bin/ii-status.sh ]; then
+  if ! grep -q "II_TOOLS_V2" /usr/local/bin/ii-status.sh; then
+    sed -i '1a # II_TOOLS_V2' /usr/local/bin/ii-status.sh
+    grep -q "timeout 15 docker ps" /usr/local/bin/ii-status.sh || \
+      sed -i 's/\bdocker ps -q/timeout 15 docker ps -q/g; s/\bdocker ps -aq/timeout 15 docker ps -aq/g; s/|| echo 100/|| echo 60/' /usr/local/bin/ii-status.sh
+    tools_chg=1
   fi
-  if [ -f /usr/local/bin/ii-test-proxy.sh ] && ! grep -q "timeout 5 docker inspect" /usr/local/bin/ii-test-proxy.sh; then
-    sed -i 's/\bdocker inspect /timeout 5 docker inspect /g' /usr/local/bin/ii-test-proxy.sh
+  if grep -q "grep -o 'ro'" /usr/local/bin/ii-status.sh; then
+    sed -i 's|RO_CHECK=.*|RO_CHECK=$(awk '\''$2=="/"{split($4,a,","); for(i in a) if(a[i]=="ro") f=1} END{print (f?"ro":"rw")}'\'' /proc/mounts)|' /usr/local/bin/ii-status.sh
+    tools_chg=1
   fi
-  echo -e "  ${G}[FIXED]${N} Da them timeout chong treo cho ii-status, ii-capacity, ii-test-proxy"
-else
-  echo -e "  ${D}[SKIP]${N}  Bo lenh ii-status/ii-capacity/ii-test-proxy da toi uu"
 fi
+if [ -f /usr/local/bin/ii-capacity.sh ] && ! grep -q "timeout 10 docker ps" /usr/local/bin/ii-capacity.sh; then
+  sed -i 's/\bdocker ps -q/timeout 10 docker ps -q/g' /usr/local/bin/ii-capacity.sh
+  tools_chg=1
+fi
+if [ -f /usr/local/bin/ii-test-proxy.sh ] && ! grep -q "timeout 5 docker inspect" /usr/local/bin/ii-test-proxy.sh; then
+  sed -i 's/\bdocker inspect /timeout 5 docker inspect /g' /usr/local/bin/ii-test-proxy.sh
+  tools_chg=1
+fi
+[ "$tools_chg" -eq 1 ] && echo -e "  ${G}[FIXED]${N} Da toi uu timeout & RO_CHECK cho ii-status, ii-capacity, ii-test-proxy" || echo -e "  ${D}[SKIP]${N}  Bo lenh ii-status/ii-capacity/ii-test-proxy da toi uu"
 
 # 1.7 RPS & Cron
 RPS_SCRIPT="/usr/local/bin/ii-net-rps.sh"
@@ -391,19 +402,24 @@ else echo -e "  ${D}[SKIP]${N}  Log Docker sach (<20MB)"; fi
 echo -e "${C}==================== [PHAN 2: KIEM TRA NHANH TOAN BO VPS] ====================${N}"
 ZRAM_MB=$(swapon --show=NAME,USED --bytes --noheadings 2>/dev/null | awk '/zram/{s+=int($2/1048576)} END{print s+0}')
 DISK_SW_MB=$(swapon --show=NAME,USED --bytes --noheadings 2>/dev/null | awk '$1 !~ /zram/ {s+=int($2/1048576)} END{print s+0}')
-echo "  Host/Load  : $(hostname) ($(nproc) vCPU) | Load: $(awk '{print $1,$2,$3}' /proc/loadavg) | $(top -bn2 -d 0.5 2>/dev/null | awk '/Cpu\(s\)/{l=$0} END{print l}' | grep -oE '[0-9.]+ (wa|st)' | tr '\n' ' ') | Disk /: $(df -h / | awk 'NR==2{print $5}')"
+FS_MODE=$(awk '$2=="/"{split($4,a,","); for(i in a) if(a[i]=="ro") f=1} END{print (f?"ro":"rw")}' /proc/mounts)
+echo "  Host/Load  : $(hostname) ($(nproc) vCPU) | Load: $(awk '{print $1,$2,$3}' /proc/loadavg) | $(top -bn2 -d 0.5 2>/dev/null | awk '/Cpu\(s\)/{l=$0} END{print l}' | grep -oE '[0-9.]+ (wa|st)' | tr '\n' ' ') | Disk /: $(df -h / | awk 'NR==2{print $5}') ($FS_MODE)"
 echo "  RAM / Swap : $(free -h | awk '/^Mem:/{print "Mem "$3"/"$2" (Avail: "$7")"}') | ZRAM=${ZRAM_MB}MB | DiskSwap=${DISK_SW_MB}MB"
 echo "  Net/Docker : Swappiness=$(cat /proc/sys/vm/swappiness) | Overcommit=$(cat /proc/sys/vm/overcommit_memory) | ARP=$(ip neigh show 2>/dev/null | wc -l)/$(cat /proc/sys/net/ipv4/neigh/default/gc_thresh3) | RPS(${MAIN_IF:-?})=$(cat /sys/class/net/${MAIN_IF:-eth0}/queues/rx-*/rps_cpus 2>/dev/null | tr '\n' ' ') | dockerd=$(ps -C dockerd -o rss= | awk '{s+=$1} END{printf "%.0f",s/1024}')MB"
 
 declare -A ST PID_MAP
-c_tot=0; c_run=0; c_bad=0
+c_tot=0; c_run=0; c_bad=0; c_wedged=0
 while IFS='|' read -r cid cname st status; do
   [[ -z "$cid" ]] && continue
   cname="${cname#/}"; c_tot=$((c_tot+1)); ST["$cname"]="$st"
   if [[ "$st" == "running" ]]; then
     c_run=$((c_run+1))
-    if [[ "$cname" == tun* ]] && [ -r "/run/containerd/io.containerd.runtime.v2.task/moby/${cid}/init.pid" ]; then
-      PID_MAP["$cname"]="$(<"/run/containerd/io.containerd.runtime.v2.task/moby/${cid}/init.pid")"
+    pfile="/run/containerd/io.containerd.runtime.v2.task/moby/${cid}/init.pid"
+    if [ -r "$pfile" ]; then
+      pid=$(<"$pfile")
+      PID_MAP["$cname"]="$pid"
+      pstate=$(ps -p "$pid" -o stat= 2>/dev/null || echo "DEAD")
+      [[ "$pstate" == Z* || "$pstate" == "DEAD" ]] && c_wedged=$((c_wedged+1))
     fi
   else c_bad=$((c_bad+1)); fi
 done < <(timeout 20 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null)
@@ -436,8 +452,9 @@ while IFS= read -r cfile; do
   (( f_bad > 0 || f_miss > 0 || p_bad > 0 || p_crlf == 1 || (f_tun > 0 && f_tun != p_cnt) )) && bad_dirs=$((bad_dirs+1)) || ok_dirs=$((ok_dirs+1))
 done < <(find /root /home /opt /srv /mnt /data -maxdepth 5 \( -name chromedata -o -name firefoxdata -o -name custom-chrome-data -o -name custom-firefox-data -o -name bitping-data -o -name mysterium-data -o -name .git \) -prune -o -name "containernames.txt" -type f -print 2>/dev/null | sort -u)
 
-echo -e "  Containers : ${G}${c_run}/${c_tot} running${N} (Loi/Exited: ${c_bad}) | Folders: ${ok_dirs} OK / ${bad_dirs} LOI"
+echo -e "  Containers : ${G}${c_run}/${c_tot} running${N} (Loi/Exited: ${c_bad} | WedgedShim: ${c_wedged}) | Folders: ${ok_dirs} OK / ${bad_dirs} LOI"
 echo -e "  TUN Socket : ${G}${tun_ok} ESTAB${N} | ${Y}${tun_zero} 0_ESTAB${N}"
 (( ${#IDLE_FOLDERS[@]} > 0 )) && printf '    - %s\n' "${IDLE_FOLDERS[@]}"
 II_MASTER_FIX_CHECK
+```
 ```

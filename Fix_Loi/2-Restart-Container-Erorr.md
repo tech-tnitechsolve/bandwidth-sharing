@@ -158,9 +158,18 @@ is_sensitive_app() {
   return 1
 }
 
+is_pid_wedged() {
+  local pid="${1:-0}" pstate
+  (( pid <= 0 )) && return 0
+  pstate=$(ps -p "$pid" -o stat= 2>/dev/null || echo "DEAD")
+  [[ "$pstate" == Z* || "$pstate" == "DEAD" ]] && return 0
+  return 1
+}
+
 tun_has_interface() {
   local t="$1" tpid="${C_PID[$1]:-0}"
   [[ "${C_ST[$t]:-}" == "running" && "$tpid" -gt 0 ]] || return 1
+  is_pid_wedged "$tpid" && return 1
   awk '/tun[0-9]*:|tap[0-9]*:/{f=1} END{exit (f?0:1)}' "/proc/${tpid}/net/dev" 2>/dev/null
 }
 
@@ -200,7 +209,11 @@ for a in "${APP_NAMES[@]}"; do
   tun_ok=1
   if [[ -n "$parent_tun" ]]; then tun_has_interface "$parent_tun" || tun_ok=0; fi
 
-  if [[ "$st" == "running" && "$pid" -gt 0 && "$tun_ok" -eq 1 ]]; then
+  if [[ "$st" == "running" && "$pid" -gt 0 && "$tun_ok" -eq 1 ]] && ! is_pid_wedged "$pid"; then
+    # App UDP (Mysterium / URnetwork): khong bat buoc phai co TCP ESTAB neu container & tun0 van khoe
+    if [[ "${a,,}" =~ ^(myst|urnetwork) ]]; then
+      HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1; continue
+    fi
     if (( $(count_tcp_estab "$pid") > 0 )); then
       HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1; continue
     fi
@@ -215,7 +228,7 @@ if (( ${#FIRST_PASS_ZERO[@]} > 0 )); then
   sleep 3
   for a in "${FIRST_PASS_ZERO[@]}"; do
     pid="${C_PID[$a]:-0}"
-    if (( pid > 0 )) && (( $(count_tcp_estab "$pid") > 0 )); then
+    if (( pid > 0 )) && ! is_pid_wedged "$pid" && (( $(count_tcp_estab "$pid") > 0 )); then
       HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1; continue
     fi
     CANDIDATE_APPS+=("$a")
@@ -347,32 +360,62 @@ if (( ${#RECOVERED_TARGETS[@]} == 0 && ${#TUNS_TO_RESTART[@]} == 0 )); then
   exit 0
 fi
 
-BATCH=3
+# Chot chan an toan: tranh restart hang loat neu bat thuong (>50% node loi ma HEALTHY_BEFORE=0)
+if (( HEALTHY_BEFORE == 0 && ${#TUN_NAMES[@]} >= 20 && ${#RECOVERED_TARGETS[@]} > (${#TUN_NAMES[@]} / 2) )); then
+  echo -e "\n${C_R}[SAFETY ABORT] Phat hien >50% node (${#RECOVERED_TARGETS[@]}/${#TUN_NAMES[@]}) bi danh dau loi cung luc voi HEALTHY_BEFORE=0 -> Tu dong DUNG de tranh restart nham hang loat!${C_0}\n"
+  exit 1
+fi
+
+smart_restart_one() {
+  local name="$1" cid pfile pid pstate
+  cid="${C_ID[$name]:-}"
+  if [ -z "$cid" ]; then
+    cid=$(timeout 10 docker ps -a --no-trunc --filter "name=^/${name}$" --format '{{.ID}}' 2>/dev/null)
+  fi
+  if [ -n "$cid" ]; then
+    pfile="/run/containerd/io.containerd.runtime.v2.task/moby/${cid}/init.pid"
+    if [ -r "$pfile" ]; then
+      pid=$(<"$pfile")
+      pstate=$(ps -p "$pid" -o stat= 2>/dev/null || echo "DEAD")
+      if [[ "$pstate" == Z* || "$pstate" == "DEAD" ]]; then
+        echo "    -> [UNWEDGE SHIM] $name (pid=$pid, state=$pstate)"
+        pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
+        sleep 2.5
+        timeout 15 docker start "$name" >/dev/null 2>&1 || timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1 || true
+        return 0
+      fi
+    fi
+  fi
+  if ! timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1; then
+    echo "    -> [TIMEOUT -> UNWEDGE SHIM] $name"
+    [ -n "$cid" ] && pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
+    sleep 2.5
+    timeout 15 docker start "$name" >/dev/null 2>&1 || true
+  fi
+}
+
 if (( ${#TUNS_TO_RESTART[@]} > 0 )); then
-  echo -e "\n${C_Y}[1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN loi (lo ${BATCH}/luot)...${C_0}"
-  for ((i=0; i<${#TUNS_TO_RESTART[@]}; i+=BATCH)); do
-    batch=("${TUNS_TO_RESTART[@]:i:BATCH}")
-    timeout 30 docker restart -t 2 "${batch[@]}" >/dev/null 2>&1 || true
-    sleep 1.5
+  echo -e "\n${C_Y}[1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN loi (tung con, tu go shim neu treo)...${C_0}"
+  for t in "${TUNS_TO_RESTART[@]}"; do
+    smart_restart_one "$t"
+    sleep 0.3
   done
   sleep 3
 fi
 
 if (( ${#APPS_AFTER_TUN[@]} > 0 )); then
-  echo -e "${C_Y}[2/3] Dang dong bo lai ${#APPS_AFTER_TUN[@]} App theo TUN moi (lo ${BATCH}/luot)...${C_0}"
-  for ((i=0; i<${#APPS_AFTER_TUN[@]}; i+=BATCH)); do
-    batch=("${APPS_AFTER_TUN[@]:i:BATCH}")
-    timeout 30 docker restart -t 2 "${batch[@]}" >/dev/null 2>&1 || true
-    sleep 1
+  echo -e "${C_Y}[2/3] Dang dong bo lai ${#APPS_AFTER_TUN[@]} App theo TUN moi...${C_0}"
+  for a in "${APPS_AFTER_TUN[@]}"; do
+    smart_restart_one "$a"
+    sleep 0.2
   done
 fi
 
 if (( ${#APPS_ONLY[@]} > 0 )); then
-  echo -e "${C_Y}[3/3] Dang hoi phuc/noi lai netns cho ${#APPS_ONLY[@]} App (GIU NGUYEN TUN song, lo ${BATCH}/luot)...${C_0}"
-  for ((i=0; i<${#APPS_ONLY[@]}; i+=BATCH)); do
-    batch=("${APPS_ONLY[@]:i:BATCH}")
-    timeout 30 docker restart -t 2 "${batch[@]}" >/dev/null 2>&1 || true
-    sleep 1
+  echo -e "${C_Y}[3/3] Dang hoi phuc/noi lai netns cho ${#APPS_ONLY[@]} App (GIU NGUYEN TUN song)...${C_0}"
+  for a in "${APPS_ONLY[@]}"; do
+    smart_restart_one "$a"
+    sleep 0.2
   done
 fi
 
@@ -411,11 +454,11 @@ for r in "${RECOVERED_TARGETS[@]}"; do
   tun_live=1
   if [[ -n "$pt" ]]; then
     tpid="${V_PID[$pt]:-0}"
-    if [[ "${V_ST[$pt]:-}" != "running" || "$tpid" -le 0 ]] || ! awk '/tun[0-9]*:|tap[0-9]*:/{f=1} END{exit (f?0:1)}' "/proc/${tpid}/net/dev" 2>/dev/null; then
+    if [[ "${V_ST[$pt]:-}" != "running" || "$tpid" -le 0 ]] || is_pid_wedged "$tpid" || ! awk '/tun[0-9]*:|tap[0-9]*:/{f=1} END{exit (f?0:1)}' "/proc/${tpid}/net/dev" 2>/dev/null; then
       tun_live=0
     fi
   fi
-  if [[ "$rst" == "running" && "$rpid" -gt 0 && "$tun_live" -eq 1 ]] && (( $(count_tcp_estab "$rpid") > 0 )); then
+  if [[ "$rst" == "running" && "$rpid" -gt 0 && "$tun_live" -eq 1 ]] && ! is_pid_wedged "$rpid" && { [[ "${r,,}" =~ ^(myst|urnetwork) ]] || (( $(count_tcp_estab "$rpid") > 0 )); }; then
     rec_ok=$((rec_ok + 1))
   else
     rec_fail=$((rec_fail + 1))
