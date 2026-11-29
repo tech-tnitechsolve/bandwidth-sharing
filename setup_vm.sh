@@ -635,7 +635,7 @@ auto_patch_engageub_repo() {
 
   while IFS= read -r pf; do
     [[ -f "$pf" ]] && sed -i 's/\r$//' "$pf" 2>/dev/null || true
-  done < <(find "${ROOTS[@]}" -maxdepth 5 -type f \( -name "*.txt" -o -name "*.list" \) -path "*/List_Proxy/*" 2>/dev/null | sort -u)
+  done < <(find "${ROOTS[@]}" -maxdepth 5 -type f \( -name "proxies.txt" -o -name "multi_ips.txt" -o -name "vpns.txt" -o -name "*.list" -o -path "*/List_Proxy/*.txt" \) 2>/dev/null | sort -u)
 
   while IFS= read -r f; do
     [[ -f "$f" ]] || continue
