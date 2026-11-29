@@ -159,10 +159,13 @@ is_sensitive_app() {
 }
 
 is_pid_wedged() {
-  local pid="${1:-0}" pstate
-  (( pid <= 0 )) && return 0
-  pstate=$(ps -p "$pid" -o stat= 2>/dev/null || echo "DEAD")
-  [[ "$pstate" == Z* || "$pstate" == "DEAD" ]] && return 0
+  local pid="${1:-0}" line tail
+  pid="${pid//[^0-9]/}"
+  (( ${pid:-0} <= 0 )) && return 0
+  [ -r "/proc/${pid}/stat" ] || return 0
+  read -r line < "/proc/${pid}/stat" 2>/dev/null || return 0
+  tail="${line##*) }"
+  [[ "${tail:0:1}" == "Z" || "${tail:0:1}" == "X" ]] && return 0
   return 1
 }
 
@@ -367,7 +370,7 @@ if (( HEALTHY_BEFORE == 0 && ${#TUN_NAMES[@]} >= 20 && ${#RECOVERED_TARGETS[@]} 
 fi
 
 smart_restart_one() {
-  local name="$1" cid pfile pid pstate
+  local name="$1" cid pfile pid
   cid="${C_ID[$name]:-}"
   if [ -z "$cid" ]; then
     cid=$(timeout 10 docker ps -a --no-trunc --filter "name=^/${name}$" --format '{{.ID}}' 2>/dev/null)
@@ -376,9 +379,8 @@ smart_restart_one() {
     pfile="/run/containerd/io.containerd.runtime.v2.task/moby/${cid}/init.pid"
     if [ -r "$pfile" ]; then
       pid=$(<"$pfile")
-      pstate=$(ps -p "$pid" -o stat= 2>/dev/null || echo "DEAD")
-      if [[ "$pstate" == Z* || "$pstate" == "DEAD" ]]; then
-        echo "    -> [UNWEDGE SHIM] $name (pid=$pid, state=$pstate)"
+      if is_pid_wedged "$pid"; then
+        echo "    -> [UNWEDGE SHIM] $name (pid=$pid)"
         pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
         sleep 2.5
         timeout 15 docker start "$name" >/dev/null 2>&1 || timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1 || true

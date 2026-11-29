@@ -412,10 +412,14 @@ while IFS='|' read -r cid cname st status; do
     c_run=$((c_run+1))
     pfile="/run/containerd/io.containerd.runtime.v2.task/moby/${cid}/init.pid"
     if [ -r "$pfile" ]; then
-      pid=$(<"$pfile")
+      pid=$(<"$pfile"); pid="${pid//[^0-9]/}"
       PID_MAP["$cname"]="$pid"
-      pstate=$(ps -p "$pid" -o stat= 2>/dev/null || echo "DEAD")
-      [[ "$pstate" == Z* || "$pstate" == "DEAD" ]] && c_wedged=$((c_wedged+1))
+      if [ -r "/proc/${pid}/stat" ] && read -r pstat_line < "/proc/${pid}/stat" 2>/dev/null; then
+        pstat_tail="${pstat_line##*) }"
+        [[ "${pstat_tail:0:1}" == "Z" || "${pstat_tail:0:1}" == "X" ]] && c_wedged=$((c_wedged+1))
+      else
+        c_wedged=$((c_wedged+1))
+      fi
     fi
   else c_bad=$((c_bad+1)); fi
 done < <(timeout 20 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null)
