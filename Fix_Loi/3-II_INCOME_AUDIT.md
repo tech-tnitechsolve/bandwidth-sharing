@@ -74,7 +74,7 @@ SW=$(cat /proc/sys/vm/swappiness 2>/dev/null); OC=$(cat /proc/sys/vm/overcommit_
 CC=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)
 NTP_OK=$(timedatectl status 2>/dev/null | grep -q "System clock synchronized: yes" && echo "YES" || echo "NO")
 DNS_OK=$(timeout 2 getent hosts api.ipify.org >/dev/null 2>&1 && echo "OK" || echo "FAIL")
-RO_FS=$(grep -w '/' /proc/mounts | awk '{print $4}' | grep -o 'ro' || echo "rw")
+RO_FS=$(awk '$2=="/"{split($4,a,","); for(i in a) if(a[i]=="ro") f=1} END{print (f?"ro":"rw")}' /proc/mounts)
 BLOAT_ACTIVE=0
 for svc in multipathd ModemManager snapd udisks2 accounts-daemon packagekit; do
   systemctl is-active --quiet "$svc" 2>/dev/null && BLOAT_ACTIVE=$((BLOAT_ACTIVE + 1))
