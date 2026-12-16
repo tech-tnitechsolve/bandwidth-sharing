@@ -645,7 +645,7 @@ execute_docker_command() {
       sleep 1
       local wait_i=0 c_state="" c_rc=0
       while (( wait_i < 10 )); do
-        read -r c_state c_rc < <(sudo docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$container_name" 2>/dev/null || echo "unknown 0")
+        read -r c_state c_rc < <(sudo timeout 10 docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$container_name" 2>/dev/null || echo "unknown 0")
         [[ "$c_state" == "running" && "${c_rc:-0}" == "0" ]] && break
         [[ "$c_state" == "restarting" || "$c_state" == "exited" || "$c_state" == "dead" ]] && break
         sleep 0.5
@@ -716,11 +716,13 @@ start_containers() {
       echo -e "${RED}There is a problem creating resolver file. Exiting..${NOCOLOUR}";
       exit 1;
     fi
-    sudo docker pull docker:cli
-    if sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then exit 0; else exit 1; fi"; then
-      docker_in_docker_detected=true
+    if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+      sudo docker pull docker:cli
+      if sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then exit 0; else exit 1; fi"; then
+        docker_in_docker_detected=true
+      fi
+      sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 1.1.1.1\nnameserver 1.0.0.1\n' > /output/$dns_resolver_file; printf 'Docker-in-Docker is detected. The script runs with limited features.\nThe files and folders are created in the same path on the host where your parent docker is installed.\n'; fi"
     fi
-    sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 1.1.1.1\nnameserver 1.0.0.1\n' > /output/$dns_resolver_file; printf 'Docker-in-Docker is detected. The script runs with limited features.\nThe files and folders are created in the same path on the host where your parent docker is installed.\n'; fi"
   fi
 
   if [[ "$ENABLE_LOGS" != true ]]; then
@@ -2446,13 +2448,22 @@ if [[ "$1" == "--delete" ]]; then
     fi
   fi
 
-  # Delete containers by container names
+  # Delete containers by container names (batch + timeout tranh treo)
   if [ -f "$container_names_file" ]; then
-    for i in `cat $container_names_file`; do
-      sudo docker rm -f $i
+    sed -i 's/\r$//' "$container_names_file"
+    mapfile -t _cnames < <(awk 'NF{print $1}' "$container_names_file")
+    for (( _idx=0; _idx<${#_cnames[@]}; _idx+=25 )); do
+      _batch=("${_cnames[@]:_idx:25}")
+      sudo timeout 45 docker rm -f "${_batch[@]}"
+      _rc=$?
+      if [ "$_rc" -eq 124 ]; then
+        echo -e "${YELLOW}Batch timeout -> chuyen sang xoa le tung container...${NOCOLOUR}"
+        for _c in "${_batch[@]}"; do
+          sudo timeout 10 docker rm -f "$_c" || echo -e "${RED}Bo qua container bi treo: $_c${NOCOLOUR}"
+        done
+      fi
     done
-    # Delete the container file
-    rm $container_names_file
+    rm -f "$container_names_file"
   fi
 
   # Delete networks
@@ -2569,8 +2580,10 @@ if [[ "$1" == "--delete" ]]; then
     fi
   done
 
-  # Delete files for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${files_to_be_removed[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    # Delete files for Docker-in-Docker
+    sudo timeout 30 docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${files_to_be_removed[@]}" || true
+  fi
 
   # Delete folders
   folders_to_be_removed+=("${files_to_be_removed[@]}")
@@ -2580,33 +2593,43 @@ if [[ "$1" == "--delete" ]]; then
     fi
   done
 
-  # Delete folders for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${folders_to_be_removed[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    # Delete folders for Docker-in-Docker
+    sudo timeout 30 docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${folders_to_be_removed[@]}" || true
+  fi
 
-  # Delete stale containers using deleted parent network (network_mode: container:<parent> where parent no longer exists)
+  # Delete stale containers using deleted parent network (an toan, chia batch + timeout)
   echo -e "${YELLOW}Deleting stale containers. This may take a few minutes...${NOCOLOUR}"
   declare -A existing
   declare -A container_data  # cid -> "name status netmode image"
-  # Single docker inspect call — add --type container to skip images/networks
-  while read -r cid cname status netmode image; do
-    cname="${cname#/}"
-    existing["$cid"]=1
-    existing["$cname"]=1
-    container_data["$cid"]="$cname $status $netmode $image"
-  done < <(sudo docker inspect --type container $(sudo docker ps -aq) --format '{{.Id}} {{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}} {{.Config.Image}}' 2>/dev/null)
-  # Single pass — no second inspect needed
-  for cid in "${!container_data[@]}"; do
-    read -r cname status netmode image <<< "${container_data[$cid]}"
-    # Only process containers with network mode referencing another container
-    [[ "$netmode" != container:* ]] && continue
-    parent="${netmode#container:}"
-    if [[ -z "${existing[$parent]}" ]]; then
-      echo -e "${YELLOW}Removing stale container:${NOCOLOUR} $cname ($status)"
-      echo -e "${YELLOW}Network Mode:${NOCOLOUR} $netmode"
-      echo -e "${YELLOW}Image:${NOCOLOUR} $image"
-      sudo docker rm -f "$cname"
+  if _dps_all=$(sudo timeout 20 docker ps -a --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null); then
+    while read -r cid cname; do
+      [[ -z "$cid" ]] && continue
+      cname="${cname#/}"
+      existing["$cid"]=1
+      existing["$cname"]=1
+    done <<< "$_dps_all"
+    if [ ${#existing[@]} -gt 0 ]; then
+      while read -r cid cname status netmode image; do
+        [[ -z "$cid" ]] && continue
+        cname="${cname#/}"
+        container_data["$cid"]="$cname $status $netmode $image"
+      done < <(sudo timeout 20 docker ps -aq --no-trunc 2>/dev/null | xargs -r -n 50 sudo timeout 15 docker inspect --type container --format '{{.Id}} {{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}} {{.Config.Image}}' 2>/dev/null)
+      for cid in "${!container_data[@]}"; do
+        read -r cname status netmode image <<< "${container_data[$cid]}"
+        [[ "$netmode" != container:* ]] && continue
+        parent="${netmode#container:}"
+        if [[ -z "${existing[$parent]}" ]]; then
+          echo -e "${YELLOW}Removing stale container:${NOCOLOUR} $cname ($status)"
+          echo -e "${YELLOW}Network Mode:${NOCOLOUR} $netmode"
+          echo -e "${YELLOW}Image:${NOCOLOUR} $image"
+          sudo timeout 15 docker rm -f "$cname" || true
+        fi
+      done
     fi
-  done
+  else
+    echo -e "${YELLOW}docker ps timeout -> bo qua buoc quet stale container de dam bao an toan.${NOCOLOUR}"
+  fi
   echo -e "${GREEN}Stale container deletion completed successfully.${NOCOLOUR}"
   exit 0
 fi
@@ -2614,37 +2637,21 @@ fi
 # Stop containers
 if [[ "$1" == "--stop" ]]; then
   echo -e "\n\nStopping Containers.."
-
-  # Stop containers by container names
   if [ -f "$container_names_file" ]; then
-    for i in `cat $container_names_file`; do
-      # Check if container exists
-      if sudo docker inspect $i >/dev/null 2>&1; then
-        # Stop container
-        sudo docker stop $i
-      else
-        echo "Container $i does not exist"
-      fi
-    done
+    sed -i 's/\r$//' "$container_names_file"
+    awk 'NF{print $1}' "$container_names_file" | xargs -r -n 25 sudo timeout 60 docker stop || true
   fi
   exit 0
 fi
 
-# Restart containers
+# Restart containers (tun/gluetun truoc, app con sau)
 if [[ "$1" == "--restart" ]]; then
   echo -e "\n\nRestarting Containers.."
-
-  # Restart containers by container names
   if [ -f "$container_names_file" ]; then
-    for i in `cat $container_names_file`; do
-      # Check if container exists
-      if sudo docker inspect $i >/dev/null 2>&1; then
-        # Restart container
-        sudo docker restart $i
-      else
-        echo "Container $i does not exist"
-      fi
-    done
+    sed -i 's/\r$//' "$container_names_file"
+    awk 'NF && $1 ~ /^(tun|gluetun)/ {print $1}' "$container_names_file" | xargs -r -n 25 sudo timeout 60 docker restart || true
+    sleep 2
+    awk 'NF && $1 !~ /^(tun|gluetun)/ {print $1}' "$container_names_file" | xargs -r -n 25 sudo timeout 60 docker restart || true
   fi
   exit 0
 fi
@@ -2680,8 +2687,10 @@ if [[ "$1" == "--deleteBackup" ]]; then
     fi
   done
 
-  # Delete backup files for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${back_up_files[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    # Delete backup files for Docker-in-Docker
+    sudo timeout 30 docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${back_up_files[@]}" || true
+  fi
 
   # Delete backup folders
   back_up_folders+=("${back_up_files[@]}")
@@ -2691,8 +2700,10 @@ if [[ "$1" == "--deleteBackup" ]]; then
     fi
   done
 
-  # Delete backup folders for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${back_up_folders[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    # Delete backup folders for Docker-in-Docker
+    sudo timeout 30 docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${back_up_folders[@]}" || true
+  fi
   exit 0
 fi
 
