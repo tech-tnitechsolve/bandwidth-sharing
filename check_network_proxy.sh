@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Script: check_network_proxy.sh (ACCURATE ZERO-CONFLICT & LOW-IMPACT EDITION)
-# - 100% Read-Only: Khong apt-get, khong sua file he thong, khong probe ra Proxy
-# - Low-Impact: renice 19 + ionice -c3, gioi han test bang thong <= 10MB/hub
-# - Pure Bash + awk: Khong phu thuoc bc/jq, xu ly nhanh 1000+ container
+# Script: check_network_proxy.sh (VM & VPS UNIFIED - PASSIVE & ZERO-CONGESTION)
+# - Tuong thich ca VM (Home NAT / Oracle / Proxmox) va VPS (KVM / LXC)
+# - 100% Read-Only: Khong apt-get, khong sua file he thong, khong probe Proxy
+# - Low-Impact: renice 19 + ionice -c3, Download cap 10MB/hub, Upload test 2MB
 # ==============================================================================
 
 if [ "$EUID" -ne 0 ]; then
@@ -20,15 +20,15 @@ command -v curl >/dev/null 2>&1 || { echo -e "${RED}[XX] Thieu lenh curl!${NC}";
 
 clear
 echo -e "${CYAN}${BOLD}=========================================================================================================${NC}"
-echo -e "${GREEN}${BOLD}                HE THONG DO LUONG DUONG TRUYEN & PROXY MASTER (PASSIVE & ZERO-CONGESTION)                ${NC}"
-echo -e "${YELLOW}                     (10 Live Hubs - Range 10MB Cap - Pure Kernel Socket Audit)                          ${NC}"
+echo -e "${GREEN}${BOLD}           HE THONG DO LUONG DUONG TRUYEN & PROXY MASTER (VM + VPS | PASSIVE & ZERO-CONGESTION)          ${NC}"
+echo -e "${YELLOW}                  (10 Live Hubs - Upload/Download Check - Kernel Socket & Drop Audit)                     ${NC}"
 echo -e "${CYAN}${BOLD}=========================================================================================================${NC}"
 
 TMP_DIR="/tmp/bench_master_$$"
 mkdir -p "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 1. MANG GOC, TAI NGUYEN VPS & IP AUTH
+# 1. MANG GOC, TAI NGUYEN HE THONG & PHAT HIEN VM/VPS
 PRIMARY_IFACE=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $5; exit}')
 [ -z "$PRIMARY_IFACE" ] && PRIMARY_IFACE=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
 LOCAL_SRC_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
@@ -44,39 +44,78 @@ COUNTRY=$(echo "$IP_INFO" | sed -n 's/.*"country":"\([^"]*\)".*/\1/p')
 COUNTRY_CODE=$(echo "$IP_INFO" | sed -n 's/.*"countryCode":"\([^"]*\)".*/\1/p')
 CITY=$(echo "$IP_INFO" | sed -n 's/.*"city":"\([^"]*\)".*/\1/p')
 
-GLOBAL_RETRANS_RATE=$(awk '/Tcp:/{getline; if($12+0>0) printf "%.2f", ($14*100)/$12; else print "0.00"}' /proc/net/snmp 2>/dev/null)
+VIRT_TYPE=$(systemd-detect-virt 2>/dev/null || echo "unknown")
+if [[ -n "$LOCAL_SRC_IP" && -n "$PUBLIC_IPV4" && "$LOCAL_SRC_IP" != "$PUBLIC_IPV4" ]]; then
+    NET_ENV="VM / Cloud NAT ($VIRT_TYPE)"
+else
+    NET_ENV="VPS Public Direct ($VIRT_TYPE)"
+fi
+
+GLOBAL_RETRANS_RATE=$(awk '
+  /^Tcp:/ {
+    if (!hdr) { for(i=1;i<=NF;i++) c[$i]=i; hdr=1 }
+    else {
+      out=$(c["OutSegs"])+0; ret=$(c["RetransSegs"])+0;
+      if (out>0) printf "%.2f", (ret*100)/out; else print "0.00"
+    }
+  }' /proc/net/snmp 2>/dev/null)
 [ -z "$GLOBAL_RETRANS_RATE" ] && GLOBAL_RETRANS_RATE="0.00"
+
 IP_FW=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)
 IP_FW_STATUS="${RED}Tat (Loi NAT)${NC}"
-[ "$IP_FW" -eq 1 ] 2>/dev/null && IP_FW_STATUS="${GREEN}Da Bat (San sang NAT)${NC}"
+[ "$IP_FW" -eq 1 ] 2>/dev/null && IP_FW_STATUS="${GREEN}Bat (NAT OK)${NC}"
 
-CPU_STAT=$(vmstat 1 2 2>/dev/null | tail -n1 | awk '{printf "Idle=%s%% | Wait=%s%% | Steal=%s%%", $(NF-2), $(NF-1), $NF}')
+TCP_CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
+QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "?")
+CT_CUR=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo "0")
+CT_MAX=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo "0")
+
+NIC_SPEED_RAW=$(cat "/sys/class/net/${PRIMARY_IFACE}/speed" 2>/dev/null || echo "")
+if [[ "$NIC_SPEED_RAW" =~ ^[0-9]+$ ]] && (( NIC_SPEED_RAW > 0 )); then
+    NIC_SPEED="${NIC_SPEED_RAW} Mbps"
+else
+    NIC_SPEED="Virtual (VirtIO/Paravirt)"
+fi
+
+NIC_ERR_DROP=$(awk -v dev="${PRIMARY_IFACE}:" '$1==dev {printf "rx_drop=%d tx_drop=%d err=%d", $5+0, $13+0, $4+$12}' /proc/net/dev 2>/dev/null)
+SOFTNET_SUM=$(awk '{d+=strtonum("0x"$2); s+=strtonum("0x"$3)} END{printf "drop=%d squeeze=%d", d+0, s+0}' /proc/net/softnet_stat 2>/dev/null || echo "N/A")
+
+DNS_MS=$(curl -4 -s --interface "$PRIMARY_IFACE" -w "%{time_namelookup}" -o /dev/null --max-time 2 http://cloudflare.com/cdn-cgi/trace 2>/dev/null | awk '{printf "%.1f", $1*1000}')
+CPU_STAT=$(vmstat 1 2 2>/dev/null | awk '
+  NR==2 { for(i=1;i<=NF;i++) col[$i]=i }
+  NR==3 { printf "Idle=%s%% | Wait=%s%% | Steal=%s%%", $(col["id"]), $(col["wa"]), $(col["st"]) }
+')
 RAM_STAT=$(free -m | awk '/^Mem:/{printf "%d/%dMB (Avail %dMB)", $3, $2, $7}')
+SWAP_STAT=$(swapon --show=NAME,USED,SIZE --noheadings 2>/dev/null | awk '{printf "%s:%s/%s ", $1, $2, $3}')
 LOAD_AVG=$(awk '{print $1, $2, $3}' /proc/loadavg)
 
-echo -e "\n${PURPLE}${BOLD}--- [1] THONG TIN MANG GOC, SUC KHOE VPS & IP AUTHENTICATION ---${NC}"
-echo -e " ${BOLD}IP WHITELIST (Dashboard Proxy):${NC} ${GREEN}${BOLD}${PUBLIC_IPV4:-Unknown}${NC}"
-printf "%-26s: %s (Local IP: %s)\n" "Card mang Outbound" "${PRIMARY_IFACE:-?}" "${LOCAL_SRC_IP:-?}"
+echo -e "\n${PURPLE}${BOLD}--- [1] THONG TIN MANG GOC, SUC KHOE VM/VPS & KERNEL NETWORK ---${NC}"
+echo -e " ${BOLD}IP WHITELIST (Dashboard Proxy):${NC} ${GREEN}${BOLD}${PUBLIC_IPV4:-Unknown}${NC} | Moi truong: ${CYAN}${NET_ENV}${NC}"
+printf "%-26s: %s (Local: %s) | Link: %s\n" "Card mang Outbound" "${PRIMARY_IFACE:-?}" "${LOCAL_SRC_IP:-?}" "$NIC_SPEED"
 printf "%-26s: %s (%s, %s)\n" "Nha mang / DataCenter" "${ISP_NAME:-Unknown}" "${CITY:-?}" "${COUNTRY:-?}"
-printf "%-26s: %b | TCP Retrans: %s%%\n" "IPv4 Forwarding (NAT)" "$IP_FW_STATUS" "$GLOBAL_RETRANS_RATE"
-printf "%-26s: Load=%s | %s | RAM=%s\n" "Tai he thong hien tai" "$LOAD_AVG" "${CPU_STAT:-N/A}" "$RAM_STAT"
+printf "%-26s: %b | TCP=%s/%s | Conntrack=%s/%s\n" "NAT & Congestion Ctrl" "$IP_FW_STATUS" "$TCP_CC" "$QDISC" "$CT_CUR" "$CT_MAX"
+printf "%-26s: Retrans=%s%% | DNS=%sms | NIC(%s) | Softnet(%s)\n" "Chat luong duong truyen" "$GLOBAL_RETRANS_RATE" "${DNS_MS:-?}" "${NIC_ERR_DROP:-?}" "$SOFTNET_SUM"
+printf "%-26s: Load=%s | %s\n" "Tai CPU hien tai" "$LOAD_AVG" "${CPU_STAT:-N/A}"
+printf "%-26s: %s | Swap: %s\n" "RAM & Swap (ZRAM)" "$RAM_STAT" "${SWAP_STAT:-None}"
 
-# 2. DO DO TRE HYBRID (10 HUB LIVE 2026)
-echo -e "\n${PURPLE}${BOLD}--- [2] DO DO TRE HYBRID (ICMP PING + TCP CONNECT FALLBACK) ---${NC}"
-printf "${BOLD}%-28s | %-12s | %-12s | %-16s${NC}\n" "Khu vuc Hub Proxy" "Do tre (RTT)" "Giao thuc" "Trang thai"
-echo "-----------------------------------------------------------------------------"
+# 2. DO DO TRE HYBRID (10 HUB LIVE)
+echo -e "\n${PURPLE}${BOLD}--- [2] DO DO TRE HYBRID (ICMP PING + JITTER + TCP FALLBACK) ---${NC}"
+printf "${BOLD}%-28s | %-12s | %-10s | %-12s | %-16s${NC}\n" "Khu vuc Hub Proxy" "Do tre (RTT)" "Jitter" "Giao thuc" "Trang thai"
+echo "-------------------------------------------------------------------------------------------"
 
 do_single_hybrid_ping() {
     local idx="$1" region="$2" host="$3" http_target="$4"
-    local ping_cmd loss raw_ping avg_ping conn_t formatted_ping
+    local ping_cmd loss raw_ping raw_mdev avg_ping jit_ping conn_t formatted_ping
 
     if command -v ping >/dev/null 2>&1; then
-        ping_cmd=$(ping -4 -I "$PRIMARY_IFACE" -c 2 -W 1 "$host" 2>/dev/null)
+        ping_cmd=$(ping -4 -I "$PRIMARY_IFACE" -c 3 -W 1 "$host" 2>/dev/null)
         loss=$(echo "$ping_cmd" | grep -oE '[0-9]+% packet loss' | grep -oE '^[0-9]+')
         if [ -n "$loss" ] && [ "$loss" -lt 100 ]; then
             raw_ping=$(echo "$ping_cmd" | tail -1 | awk -F '/' '{print $5}')
+            raw_mdev=$(echo "$ping_cmd" | tail -1 | awk -F '/' '{print $7}' | awk '{print $1}')
             avg_ping=$(awk -v p="$raw_ping" 'BEGIN {printf "%.1f", p+0}' 2>/dev/null)
-            printf "%-28s | ${GREEN}%-9s ms${NC} | %-12s | %b\n" "$region" "$avg_ping" "ICMP Ping" "${GREEN}Mo (Sach)${NC}" > "$TMP_DIR/ping_$idx.txt"
+            jit_ping=$(awk -v j="$raw_mdev" 'BEGIN {printf "%.1f", j+0}' 2>/dev/null)
+            printf "%-28s | ${GREEN}%-9s ms${NC} | %-7s ms | %-12s | %b\n" "$region" "$avg_ping" "$jit_ping" "ICMP (${loss}%)" "${GREEN}Mo (Sach)${NC}" > "$TMP_DIR/ping_$idx.txt"
             return
         fi
     fi
@@ -84,9 +123,9 @@ do_single_hybrid_ping() {
     conn_t=$(curl -4 -s --interface "$PRIMARY_IFACE" -w "%{time_connect}" -o /dev/null --max-time 2 "$http_target" 2>/dev/null)
     if awk -v s="${conn_t:-0}" 'BEGIN{exit (s+0>0?0:1)}'; then
         formatted_ping=$(awk -v s="$conn_t" 'BEGIN {printf "%.1f", s * 1000}')
-        printf "%-28s | ${CYAN}%-9s ms${NC} | %-12s | %b\n" "$region" "$formatted_ping" "TCP/HTTP" "${YELLOW}Vuot chan ICMP${NC}" > "$TMP_DIR/ping_$idx.txt"
+        printf "%-28s | ${CYAN}%-9s ms${NC} | %-10s | %-12s | %b\n" "$region" "$formatted_ping" "-" "TCP/HTTP" "${YELLOW}Vuot chan ICMP${NC}" > "$TMP_DIR/ping_$idx.txt"
     else
-        printf "%-28s | ${RED}%-9s ms${NC} | %-12s | %b\n" "$region" "Timeout" "Failed" "${RED}Mat ket noi${NC}" > "$TMP_DIR/ping_$idx.txt"
+        printf "%-28s | ${RED}%-9s ms${NC} | %-10s | %-12s | %b\n" "$region" "Timeout" "-" "Failed" "${RED}Mat ket noi${NC}" > "$TMP_DIR/ping_$idx.txt"
     fi
 }
 
@@ -106,9 +145,9 @@ for i in {0..9}; do
     [ -f "$TMP_DIR/ping_$i.txt" ] && cat "$TMP_DIR/ping_$i.txt"
 done
 
-# 3. DO BANG THONG AN TOAN (CAP 10MB / MAX 3s - KHONG GAY NGHEN CONTAINER)
-echo -e "\n${PURPLE}${BOLD}--- [3] DO BANG THONG THUC TE AN TOAN (GIOI HAN 10MB/HUB - CHONG NGHEN) ---${NC}"
-printf "${BOLD}%-28s | %-16s | %-18s | %-12s${NC}\n" "Vi tri may chu Test" "Toc do Download" "Ha tang Server" "Trang thai"
+# 3. DO BANG THONG AN TOAN (DOWNLOAD CAP 10MB/HUB + UPLOAD TEST 2MB)
+echo -e "\n${PURPLE}${BOLD}--- [3] DO BANG THONG DOWNLOAD (CAP 10MB/HUB) & UPLOAD (2MB CLOUDFLARE EDGE) ---${NC}"
+printf "${BOLD}%-28s | %-16s | %-18s | %-12s${NC}\n" "Vi tri may chu Test" "Toc do" "Ha tang Server" "Trang thai"
 echo "------------------------------------------------------------------------------------"
 
 run_direct_speedtest() {
@@ -185,8 +224,18 @@ run_direct_speedtest "9. AU (Uc - Sydney)" \
     "https://speed.cloudflare.com/__down?bytes=10000000" \
     "Leaseweb AU / CF" "intl"
 
-# 4. DO LUU LUONG CONTAINER & SOCKET THUC TE (100% PASSIVE, KHONG PROBE PROXY)
-echo -e "\n${PURPLE}${BOLD}--- [4] DO DU LIEU CONTAINER & TUNNEL KERNEL (100% PASSIVE) ---${NC}"
+UP_RAW=$(dd if=/dev/zero bs=65536 count=32 status=none 2>/dev/null | curl -4 -s --interface "$PRIMARY_IFACE" --data-binary @- -w "%{speed_upload} %{http_code}" -o /dev/null --max-time 3 https://speed.cloudflare.com/__up 2>/dev/null)
+UP_BYTES=$(echo "$UP_RAW" | awk '{print $1}')
+UP_CODE=$(echo "$UP_RAW" | awk '{print $2}')
+if [[ "$UP_CODE" == "200" ]] && awk -v b="${UP_BYTES:-0}" 'BEGIN{exit (b+0>0?0:1)}'; then
+    UP_MBPS=$(awk -v b="$UP_BYTES" 'BEGIN {printf "%.2f", (b * 8) / 1000000}')
+    printf "%-28s | ${CYAN}%-11s Mbps${NC} | %-18s | ${GREEN}%s${NC}\n" "UPLOAD (Cloudflare PoP)" "$UP_MBPS" "Anycast Edge (2MB)" "OK ($UP_CODE)"
+else
+    printf "%-28s | ${YELLOW}%-11s Mbps${NC} | %-18s | ${YELLOW}%s${NC}\n" "UPLOAD (Cloudflare PoP)" "0.00" "Anycast Edge (2MB)" "HTTP ${UP_CODE:-000}"
+fi
+
+# 4. DO LUU LUONG CONTAINER & LIVE HOST BANDWIDTH (100% PASSIVE)
+echo -e "\n${PURPLE}${BOLD}--- [4] DO DU LIEU CONTAINER, TUNNEL KERNEL & LIVE BANDWIDTH (100% PASSIVE) ---${NC}"
 
 declare -A CTR_TO_FOLDER CTR_APP_ORD FOLDER_PROXIES_COUNT FOLDER_PROXY_BY_IDX
 while IFS= read -r cn_file; do
@@ -219,19 +268,25 @@ while IFS= read -r cn_file; do
 done < <(find /root /home /opt /srv -maxdepth 4 -name containernames.txt -type f 2>/dev/null)
 
 read_proc_net_dev() {
-    local pid="$1" has_tun=0 eth_rx=0 eth_tx=0 ifname rest r_b t_b
+    local pid="$1" has_tun=0 eth_rx=0 eth_tx=0 fb_rx=0 fb_tx=0 ifname rest r_b t_b
     RET_RX=0; RET_TX=0
     [ -z "$pid" ] || [ ! -r "/proc/$pid/net/dev" ] && return
     while IFS=": " read -r ifname rest; do
+        [[ "$ifname" == "lo" || "$ifname" == Inter* || "$ifname" == face* ]] && continue
         if [[ "$ifname" =~ ^(tun0|tap0)$ ]]; then
             read -r r_b _ _ _ _ _ _ _ t_b _ <<< "$rest"
             RET_RX=$(( RET_RX + r_b )); RET_TX=$(( RET_TX + t_b )); has_tun=1
         elif [ "$ifname" == "eth0" ]; then
             read -r r_b _ _ _ _ _ _ _ t_b _ <<< "$rest"
             eth_rx=$r_b; eth_tx=$t_b
+        else
+            read -r r_b _ _ _ _ _ _ _ t_b _ <<< "$rest"
+            fb_rx=$(( fb_rx + r_b )); fb_tx=$(( fb_tx + t_b ))
         fi
     done < "/proc/$pid/net/dev" 2>/dev/null
-    if [ "$has_tun" -eq 0 ]; then RET_RX=$eth_rx; RET_TX=$eth_tx; fi
+    if [ "$has_tun" -eq 0 ]; then
+        if (( eth_rx > 0 || eth_tx > 0 )); then RET_RX=$eth_rx; RET_TX=$eth_tx; else RET_RX=$fb_rx; RET_TX=$fb_tx; fi
+    fi
 }
 
 count_estab_non_loopback() {
@@ -245,7 +300,6 @@ format_bytes() {
     local sum_b="$1"
     local mb_int=$(( sum_b / 1048576 ))
     local mb_dec=$(( (sum_b % 1048576) * 10 / 1048576 ))
-    RET_RAW_MB="${mb_int}.${mb_dec}"
     if [ "$sum_b" -ge 1073741824 ]; then
         local gb_int=$(( sum_b / 1073741824 ))
         local gb_dec=$(( (sum_b % 1073741824) * 10 / 1073741824 ))
@@ -263,7 +317,7 @@ format_speed_kbs() {
 }
 
 get_fast_proxy() {
-    local cname="$1" fname="$2" cpid="$3" parent_cpid="$4" p_res="" target_p raw_cmd total_p ord idx
+    local cname="$1" fname="$2" cpid="$3" parent_cpid="$4" p_res="" target_p raw_cmd total_p idx
     for target_p in "$parent_cpid" "$cpid"; do
         if [ -n "$target_p" ] && [ -r "/proc/$target_p/cmdline" ]; then
             raw_cmd=$(tr '\0' ' ' < "/proc/$target_p/cmdline" 2>/dev/null)
@@ -294,11 +348,22 @@ get_fast_proxy() {
 }
 
 ACTIVE_CNT=0; IDLE_CNT=0; DEAD_NODES_LIST=()
-if ! command -v docker &>/dev/null || ! systemctl is-active --quiet docker; then
+LIVE_IF_RX="0.00"; LIVE_IF_TX="0.00"
+read -r IF_RX1 IF_TX1 < <(awk -v dev="${PRIMARY_IFACE}:" '$1==dev {print $2+0, $10+0}' /proc/net/dev 2>/dev/null || echo "0 0")
+
+if ! command -v docker &>/dev/null || ! systemctl is-active --quiet docker 2>/dev/null; then
+    sleep 2
+    read -r IF_RX2 IF_TX2 < <(awk -v dev="${PRIMARY_IFACE}:" '$1==dev {print $2+0, $10+0}' /proc/net/dev 2>/dev/null || echo "0 0")
+    LIVE_IF_RX=$(awk -v a="$IF_RX1" -v b="$IF_RX2" 'BEGIN{printf "%.2f", (b>a ? (b-a)*8/2000000 : 0)}')
+    LIVE_IF_TX=$(awk -v a="$IF_TX1" -v b="$IF_TX2" 'BEGIN{printf "%.2f", (b>a ? (b-a)*8/2000000 : 0)}')
     echo -e "${YELLOW}[!] Docker chua duoc cai dat hoac chua chay.${NC}"
 else
     CONTAINERS=$(timeout 10 docker ps -q --no-trunc 2>/dev/null || true)
     if [ -z "$CONTAINERS" ]; then
+        sleep 2
+        read -r IF_RX2 IF_TX2 < <(awk -v dev="${PRIMARY_IFACE}:" '$1==dev {print $2+0, $10+0}' /proc/net/dev 2>/dev/null || echo "0 0")
+        LIVE_IF_RX=$(awk -v a="$IF_RX1" -v b="$IF_RX2" 'BEGIN{printf "%.2f", (b>a ? (b-a)*8/2000000 : 0)}')
+        LIVE_IF_TX=$(awk -v a="$IF_TX1" -v b="$IF_TX2" 'BEGIN{printf "%.2f", (b>a ? (b-a)*8/2000000 : 0)}')
         echo -e "${YELLOW}[!] Khong co Container Docker nao dang chay.${NC}"
     else
         echo -e "${YELLOW}[*] Dang do dong loat trong 2 giay (Passive /proc)...${NC}\n"
@@ -306,7 +371,7 @@ else
             "Container" "Thu Muc / Cluster" "Live RX" "Live TX" "Tong Data" "ESTAB"
         echo "------------------------------------------------------------------------------------------------------------"
 
-        declare -A C_PIDS C_NAMES C_RX1 C_TX1 C_TOTAL_FORMAT C_TOTAL_RAW_MB C_FOLDERS C_IS_TUN_GATEWAY C_PARENT_REF NAME_TO_PID ID_TO_PID
+        declare -A C_PIDS C_NAMES C_RX1 C_TX1 C_TOTAL_FORMAT C_FOLDERS C_IS_TUN_GATEWAY C_PARENT_REF NAME_TO_PID ID_TO_PID
         while IFS="|" read -r c_id c_pid c_name c_netmode; do
             [ -z "$c_id" ] && continue
             c_name="${c_name#/}"
@@ -324,11 +389,15 @@ else
                 read_proc_net_dev "$c_pid"
                 C_RX1["$c_id"]=$RET_RX; C_TX1["$c_id"]=$RET_TX
                 format_bytes $(( RET_RX + RET_TX ))
-                C_TOTAL_RAW_MB["$c_id"]="$RET_RAW_MB"; C_TOTAL_FORMAT["$c_id"]="$RET_FORMAT_STR"
+                C_TOTAL_FORMAT["$c_id"]="$RET_FORMAT_STR"
             fi
         done < <(echo "$CONTAINERS" | xargs -r -n 100 timeout 15 docker inspect --format '{{.Id}}|{{.State.Pid}}|{{.Name}}|{{.HostConfig.NetworkMode}}' 2>/dev/null)
 
         sleep 2
+        read -r IF_RX2 IF_TX2 < <(awk -v dev="${PRIMARY_IFACE}:" '$1==dev {print $2+0, $10+0}' /proc/net/dev 2>/dev/null || echo "0 0")
+        LIVE_IF_RX=$(awk -v a="$IF_RX1" -v b="$IF_RX2" 'BEGIN{printf "%.2f", (b>a ? (b-a)*8/2000000 : 0)}')
+        LIVE_IF_TX=$(awk -v a="$IF_TX1" -v b="$IF_TX2" 'BEGIN{printf "%.2f", (b>a ? (b-a)*8/2000000 : 0)}')
+
         for CID in "${!C_PIDS[@]}"; do
             cname="${C_NAMES[$CID]}"
             if [ -n "${C_IS_TUN_GATEWAY[$cname]:-}" ] || [ -n "${C_IS_TUN_GATEWAY[$CID]:-}" ]; then continue; fi
@@ -358,9 +427,11 @@ else
     fi
 fi
 
-# 5. AUDIT NODE 0_ESTAB (KHONG DUNG PROXY)
-echo -e "\n${PURPLE}${BOLD}--- [5] TONG KET TRANG THAI NODE (PASSIVE AUDIT) ---${NC}"
+# 5. TONG KET DUONG TRUYEN & TRANG THAI NODE
+echo -e "\n${PURPLE}${BOLD}--- [5] TONG KET DUONG TRUYEN & TRANG THAI NODE (PASSIVE AUDIT) ---${NC}"
+echo -e " ${BOLD}Luu luong thuc te dang chay tren ${PRIMARY_IFACE}:${NC} ${CYAN}IN = ${LIVE_IF_RX} Mbps${NC} | ${GREEN}OUT = ${LIVE_IF_TX} Mbps${NC}"
 echo -e " ${GREEN}Dang truyen (Active):${NC} $ACTIVE_CNT | ${CYAN}Cho task (Idle nhung ESTAB > 0):${NC} $IDLE_CNT | ${RED}Mat ket noi (0_ESTAB):${NC} ${#DEAD_NODES_LIST[@]}"
+
 if [ ${#DEAD_NODES_LIST[@]} -gt 0 ]; then
     echo -e "\n 🔴 ${RED}${BOLD}CAC NODE BI 0_ESTAB (CAN CHECK PROXY HOAC RESTART CAP TUN/APP):${NC}"
     printf "${BOLD}%-22s | %-24s | %-54s | %-10s${NC}\n" "Container" "Thu Muc Cluster" "Dong Proxy" "Da Cay"
@@ -371,6 +442,13 @@ if [ ${#DEAD_NODES_LIST[@]} -gt 0 ]; then
     done
 else
     echo -e " 🟢 ${GREEN}${BOLD}HOAN HAO:${NC} 100% Node dang thong ket noi ESTAB."
+fi
+
+if [[ "$COUNTRY_CODE" == "VN" ]] || [[ "$COUNTRY" == *"Vietnam"* ]]; then
+    VN_SPEED="0"; [ -f "$TMP_DIR/dl_vn.txt" ] && VN_SPEED=$(head -n 1 "$TMP_DIR/dl_vn.txt")
+    echo -e "\n 🇻🇳 ${CYAN}${BOLD}MOI TRUONG VIET NAM (${NET_ENV}):${NC} DL noi dia ~${VN_SPEED} Mbps | Uu tien Proxy VN/SG, han che nhet qua nhieu Proxy Au/My neu Upload thap."
+else
+    echo -e "\n 🌐 ${CYAN}${BOLD}MOI TRUONG QUOC TE (${COUNTRY} - ${NET_ENV}):${NC} Uu tien Proxy cung khu vuc co RTT < 30ms & Speed cao nhat o muc [2]-[3]."
 fi
 
 echo -e "\n${CYAN}=========================================================================================================${NC}\n"
