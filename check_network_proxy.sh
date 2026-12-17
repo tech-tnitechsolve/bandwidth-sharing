@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Script: check_network_proxy.sh (14 HUBS GLOBAL + LIVE CONGESTION AUDIT)
+# Script: check_network_proxy.sh (FINAL - 14 HUBS + TRUE CAPACITY + ZERO LAG)
 # - Tuong thich VM (Home NAT / Oracle / Proxmox) & VPS (KVM / LXC)
 # - 100% Read-Only: Khong apt-get, khong sua file he thong, khong probe Proxy
-# - Ultra Low-Impact: renice 19 + ionice -c3, DL cap 4MB/hub, UL cap 2MB
+# - Do chuan 1Gbps+: DL cap 10MB (max 2.5s) & UL 4MB tru handshake (khong nghen)
 # ==============================================================================
 
 if [ "$EUID" -ne 0 ]; then
@@ -20,7 +20,7 @@ command -v curl >/dev/null 2>&1 || { echo -e "${RED}[XX] Thieu lenh curl!${NC}";
 
 echo -e "\n${CYAN}${BOLD}=========================================================================================================${NC}"
 echo -e "${GREEN}${BOLD}       HE THONG DO LUONG DUONG TRUYEN & PROXY MASTER (14 HUBS | VM+VPS | LIVE CONGESTION AUDIT)         ${NC}"
-echo -e "${YELLOW}              (Zero-Intervention - Cap 4MB/Hub - Do Live Drop/Retrans 2s - Pure Kernel Audit)            ${NC}"
+echo -e "${YELLOW}          (Zero-Intervention - Cap 10MB/2.5s Tru Handshake - Do Live Drop/Retrans 2s)                  ${NC}"
 echo -e "${CYAN}${BOLD}=========================================================================================================${NC}"
 
 TMP_DIR="/tmp/bench_master_$$"
@@ -100,7 +100,7 @@ printf "%-26s: BootRetrans=%s%% | DNS=%sms | HostPort=%s/%s\n" "Thong so nen tan
 printf "%-26s: Load=%s | Idle=%s%% | Wait=%s%% | Steal=%s%% | PSI(io=%s mem=%s)\n" "Tai CPU / IO / Steal" "$LOAD_AVG" "$CPU_IDLE" "$CPU_WAIT" "$CPU_STEAL" "$PSI_IO" "$PSI_MEM"
 printf "%-26s: %s/%sMB (Avail %sMB) | Swap: %s\n" "RAM & Swap (ZRAM)" "$RAM_USED" "$RAM_TOTAL" "$RAM_AVAIL" "${SWAP_STAT:-None}"
 
-# 2. DO DO TRE HYBRID (14 HUBS: VN, SG, JP, HK, IN, CN, US-W, US-E, CA, UK, DE, NL, FR, AU)
+# 2. DO DO TRE HYBRID 14 HUBS TOAN CAU (ICMP -c 3 + JITTER + TCP FALLBACK)
 echo -e "\n${PURPLE}${BOLD}--- [2] DO DO TRE HYBRID 14 HUBS TOAN CAU (ICMP + JITTER + TCP FALLBACK) ---${NC}"
 printf "${BOLD}%-28s | %-12s | %-10s | %-12s | %-16s${NC}\n" "Khu vuc Hub Proxy" "Do tre (RTT)" "Jitter" "Giao thuc" "Trang thai"
 echo "-------------------------------------------------------------------------------------------"
@@ -110,7 +110,7 @@ do_single_hybrid_ping() {
     local ping_cmd loss raw_ping raw_mdev avg_ping jit_ping conn_t formatted_ping
 
     if command -v ping >/dev/null 2>&1; then
-        ping_cmd=$(ping -4 -I "$PRIMARY_IFACE" -c 2 -W 1 "$host" 2>/dev/null)
+        ping_cmd=$(ping -4 -I "$PRIMARY_IFACE" -c 3 -W 1 "$host" 2>/dev/null)
         loss=$(echo "$ping_cmd" | grep -oE '[0-9]+% packet loss' | grep -oE '^[0-9]+')
         if [ -n "$loss" ] && [ "$loss" -lt 100 ]; then
             raw_ping=$(echo "$ping_cmd" | tail -1 | awk -F '/' '{print $5}')
@@ -138,7 +138,7 @@ do_single_hybrid_ping  1 "01. SG (Singapore)"            "speedtest.sin1.sg.leas
 do_single_hybrid_ping  2 "02. JP (Japan - Tokyo)"        "speedtest.tyo11.jp.leaseweb.net" "http://speedtest.tyo11.jp.leaseweb.net/10mb.bin" &
 do_single_hybrid_ping  3 "03. HK (Hong Kong)"            "speedtest.hkg12.hk.leaseweb.net" "http://speedtest.hkg12.hk.leaseweb.net/10mb.bin" &
 do_single_hybrid_ping  4 "04. IN (India - Mumbai)"       "bom-in-ping.vultr.com"           "https://bom-in-ping.vultr.com/vultr.com.100MB.bin" &
-do_single_hybrid_ping  5 "05. CN (China - Aliyun/HW)"    "mirrors.aliyun.com"              "https://mirrors.aliyun.com/ubuntu/ls-lR.gz" &
+do_single_hybrid_ping  5 "05. CN (China - Beijing/TUNA)" "mirrors.tuna.tsinghua.edu.cn"    "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz" &
 do_single_hybrid_ping  6 "06. US West (San Francisco)"   "speedtest.sfo12.us.leaseweb.net" "http://speedtest.sfo12.us.leaseweb.net/10mb.bin" &
 do_single_hybrid_ping  7 "07. US East (New York)"        "speedtest.nyc1.us.leaseweb.net"  "http://speedtest.nyc1.us.leaseweb.net/10mb.bin" &
 do_single_hybrid_ping  8 "08. CA (Canada - BHS)"         "bhs.proof.ovh.ca"                "http://bhs.proof.ovh.ca/files/10Mio.dat" &
@@ -153,32 +153,40 @@ for i in {0..13}; do
     [ -f "$TMP_DIR/ping_$i.txt" ] && cat "$TMP_DIR/ping_$i.txt"
 done
 
-# 3. DO BANG THONG AN TOAN (CAP 4MB/HUB - MAX 2.5s + UPLOAD 2MB)
-echo -e "\n${PURPLE}${BOLD}--- [3] DO BANG THONG AN TOAN 14 HUBS (CAP 4MB/HUB, NGHI 0.35s - 0% NGHEN) ---${NC}"
+# 3. DO BANG THONG CHUAN (CAP 10MB / MAX 2.5s + TRU HANDSHAKE + UPLOAD 4MB)
+echo -e "\n${PURPLE}${BOLD}--- [3] DO BANG THONG THUC TE CHUAN (CAP 10MB/2.5s TRU HANDSHAKE + UPLOAD 4MB) ---${NC}"
 printf "${BOLD}%-28s | %-16s | %-20s | %-12s${NC}\n" "Vi tri may chu Test" "Toc do" "Ha tang Server" "Trang thai"
 echo "--------------------------------------------------------------------------------------"
 
+calc_payload_mbps() {
+    local sz="$1" t_tot="$2" t_pre="$3" spd="$4"
+    awk -v sz="$sz" -v tt="$t_tot" -v tp="$t_pre" -v sp="$spd" '
+      BEGIN {
+        dt = tt - tp;
+        if (sz > 0 && dt > 0.02) printf "%.2f", (sz * 8) / (dt * 1000000);
+        else printf "%.2f", (sp * 8) / 1000000;
+      }'
+}
+
 run_direct_speedtest() {
     local target_name="$1" primary_url="$2" backup_url="$3" dc_name="$4" tag="$5"
-    local speed_raw speed_bytes http_code dl_mbps
+    local raw sz code tt tst spd dl_mbps
 
-    speed_raw=$(curl -4 -sL --interface "$PRIMARY_IFACE" -r 0-4194303 -w "%{speed_download} %{http_code}" -o /dev/null --max-time 2.5 "$primary_url" 2>/dev/null)
-    speed_bytes=$(echo "$speed_raw" | awk '{print $1}')
-    http_code=$(echo "$speed_raw" | awk '{print $2}')
+    raw=$(curl -4 -sL --interface "$PRIMARY_IFACE" -r 0-10485759 -w "%{size_download} %{http_code} %{time_total} %{time_starttransfer} %{speed_download}" -o /dev/null --max-time 2.5 "$primary_url" 2>/dev/null)
+    read -r sz code tt tst spd <<< "$raw"
 
-    if [[ "$http_code" != "200" && "$http_code" != "206" ]] || ! awk -v b="${speed_bytes:-0}" 'BEGIN{exit (b+0>0?0:1)}'; then
-        speed_raw=$(curl -4 -sL --interface "$PRIMARY_IFACE" -r 0-4194303 -w "%{speed_download} %{http_code}" -o /dev/null --max-time 2.5 "$backup_url" 2>/dev/null)
-        speed_bytes=$(echo "$speed_raw" | awk '{print $1}')
-        http_code=$(echo "$speed_raw" | awk '{print $2}')
+    if [[ "$code" != "200" && "$code" != "206" ]] || ! awk -v b="${sz:-0}" 'BEGIN{exit (b+0>0?0:1)}'; then
+        raw=$(curl -4 -sL --interface "$PRIMARY_IFACE" -r 0-10485759 -w "%{size_download} %{http_code} %{time_total} %{time_starttransfer} %{speed_download}" -o /dev/null --max-time 2.5 "$backup_url" 2>/dev/null)
+        read -r sz code tt tst spd <<< "$raw"
     fi
 
-    if [[ "$http_code" == "200" || "$http_code" == "206" ]] && awk -v b="${speed_bytes:-0}" 'BEGIN{exit (b+0>0?0:1)}'; then
-        dl_mbps=$(awk -v b="$speed_bytes" 'BEGIN {printf "%.2f", (b * 8) / 1000000}')
-        printf "%-28s | ${GREEN}%-11s Mbps${NC} | %-20s | ${GREEN}%s${NC}\n" "$target_name" "$dl_mbps" "$dc_name" "OK ($http_code)"
+    if [[ "$code" == "200" || "$code" == "206" ]] && awk -v b="${sz:-0}" 'BEGIN{exit (b+0>0?0:1)}'; then
+        dl_mbps=$(calc_payload_mbps "${sz:-0}" "${tt:-0}" "${tst:-0}" "${spd:-0}")
+        printf "%-28s | ${GREEN}%-11s Mbps${NC} | %-20s | ${GREEN}%s${NC}\n" "$target_name" "$dl_mbps" "$dc_name" "OK ($code)"
         echo "$dl_mbps|$target_name" >> "$TMP_DIR/dl_list.txt"
         [ "$tag" == "vn" ] && echo "$dl_mbps" > "$TMP_DIR/dl_vn.txt"
     else
-        printf "%-28s | ${RED}%-11s Mbps${NC} | %-20s | ${RED}%s${NC}\n" "$target_name" "0.00" "$dc_name" "Loi HTTP ${http_code:-000}"
+        printf "%-28s | ${RED}%-11s Mbps${NC} | %-20s | ${RED}%s${NC}\n" "$target_name" "0.00" "$dc_name" "Loi HTTP ${code:-000}"
     fi
     sleep 0.35
 }
@@ -188,7 +196,7 @@ run_direct_speedtest "01. SG (Singapore)"            "http://speedtest.sin1.sg.l
 run_direct_speedtest "02. JP (Japan - Tokyo)"        "http://speedtest.tyo11.jp.leaseweb.net/10mb.bin"        "https://hnd-jp-ping.vultr.com/vultr.com.100MB.bin"     "Leaseweb TYO / Vultr"  "intl"
 run_direct_speedtest "03. HK (Hong Kong)"            "http://speedtest.hkg12.hk.leaseweb.net/10mb.bin"        "http://hkg.download.datapacket.com/100mb.bin"          "Leaseweb HKG / CDN77"  "intl"
 run_direct_speedtest "04. IN (India - Mumbai)"       "https://bom-in-ping.vultr.com/vultr.com.100MB.bin"     "https://del-in-ping.vultr.com/vultr.com.100MB.bin"     "Vultr Mumbai / Delhi"  "intl"
-run_direct_speedtest "05. CN (China - Aliyun/HW)"    "https://mirrors.aliyun.com/ubuntu/ls-lR.gz"             "https://mirrors.huaweicloud.com/ubuntu/ls-lR.gz"       "Aliyun / Huawei CN"    "intl"
+run_direct_speedtest "05. CN (China - Beijing/TUNA)" "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"  "https://mirrors.aliyun.com/ubuntu/ls-lR.gz"            "TUNA Beijing / Aliyun" "intl"
 run_direct_speedtest "06. US West (San Francisco)"   "http://speedtest.sfo12.us.leaseweb.net/10mb.bin"        "http://speedtest.lax12.us.leaseweb.net/10mb.bin"       "Leaseweb SFO / LAX"    "intl"
 run_direct_speedtest "07. US East (New York)"        "http://speedtest.nyc1.us.leaseweb.net/10mb.bin"        "http://speedtest.wdc2.us.leaseweb.net/10mb.bin"        "Leaseweb NYC / WDC"    "intl"
 run_direct_speedtest "08. CA (Canada - BHS)"         "http://bhs.proof.ovh.ca/files/10Mio.dat"               "http://speedtest.chi11.us.leaseweb.net/10mb.bin"       "OVH CA / Leaseweb"     "intl"
@@ -199,14 +207,13 @@ run_direct_speedtest "12. FR (France - Paris/OVH)"   "http://gra.proof.ovh.net/f
 run_direct_speedtest "13. AU (Australia - Sydney)"   "http://speedtest.syd12.au.leaseweb.net/10mb.bin"        "https://speed.cloudflare.com/__down?bytes=10000000"    "Leaseweb AU / CF"      "intl"
 
 UP_MBPS="0.00"
-UP_RAW=$(dd if=/dev/zero bs=65536 count=32 status=none 2>/dev/null | curl -4 -s --interface "$PRIMARY_IFACE" --data-binary @- -w "%{speed_upload} %{http_code}" -o /dev/null --max-time 3 https://speed.cloudflare.com/__up 2>/dev/null)
-UP_BYTES=$(echo "$UP_RAW" | awk '{print $1}')
-UP_CODE=$(echo "$UP_RAW" | awk '{print $2}')
-if [[ "$UP_CODE" == "200" ]] && awk -v b="${UP_BYTES:-0}" 'BEGIN{exit (b+0>0?0:1)}'; then
-    UP_MBPS=$(awk -v b="$UP_BYTES" 'BEGIN {printf "%.2f", (b * 8) / 1000000}')
-    printf "%-28s | ${CYAN}%-11s Mbps${NC} | %-20s | ${GREEN}%s${NC}\n" "UPLOAD (Cloudflare PoP)" "$UP_MBPS" "Anycast Edge (2MB)" "OK ($UP_CODE)"
+UP_RAW=$(dd if=/dev/zero bs=65536 count=64 status=none 2>/dev/null | curl -4 -s --interface "$PRIMARY_IFACE" --data-binary @- -w "%{size_upload} %{http_code} %{time_total} %{time_pretransfer} %{speed_upload}" -o /dev/null --max-time 3 https://speed.cloudflare.com/__up 2>/dev/null)
+read -r u_sz u_code u_tt u_tp u_spd <<< "$UP_RAW"
+if [[ "$u_code" == "200" ]] && awk -v b="${u_sz:-0}" 'BEGIN{exit (b+0>0?0:1)}'; then
+    UP_MBPS=$(calc_payload_mbps "${u_sz:-0}" "${u_tt:-0}" "${u_tp:-0}" "${u_spd:-0}")
+    printf "%-28s | ${CYAN}%-11s Mbps${NC} | %-20s | ${GREEN}%s${NC}\n" "UPLOAD (Cloudflare PoP)" "$UP_MBPS" "Anycast Edge (4MB)" "OK ($u_code)"
 else
-    printf "%-28s | ${YELLOW}%-11s Mbps${NC} | %-20s | ${YELLOW}%s${NC}\n" "UPLOAD (Cloudflare PoP)" "0.00" "Anycast Edge (2MB)" "HTTP ${UP_CODE:-000}"
+    printf "%-28s | ${YELLOW}%-11s Mbps${NC} | %-20s | ${YELLOW}%s${NC}\n" "UPLOAD (Cloudflare PoP)" "0.00" "Anycast Edge (4MB)" "HTTP ${u_code:-000}"
 fi
 
 # 4. DO LUU LUONG CONTAINER & LIVE DELTA KERNEL TRONG 2 GIAY (100% PASSIVE)
@@ -311,7 +318,7 @@ get_fast_proxy() {
 }
 
 sample_kernel_counters() {
-    local out_if rx tx rxd txd tout tret snd sns
+    local rx tx rxd txd tout tret snd sns
     read -r rx tx rxd txd < <(awk -v dev="${PRIMARY_IFACE}:" '$1==dev {print $2+0, $10+0, $5+0, $13+0}' /proc/net/dev 2>/dev/null || echo "0 0 0 0")
     read -r tout tret < <(awk '
       /^Tcp:/ {
@@ -378,9 +385,14 @@ else
 
             if [ "$CONNS" -eq 0 ] && [ "$DIFF_RX" -le 204 ] && [ "$DIFF_TX" -le 614 ]; then
                 p_ref="${C_PARENT_REF[$CID]:-}"
-                PARENT_PID="${NAME_TO_PID[$p_ref]:-${ID_TO_PID[$p_ref]:-}}"
+                PARENT_PID=""
+                [ -n "$p_ref" ] && PARENT_PID="${NAME_TO_PID[$p_ref]:-${ID_TO_PID[$p_ref]:-}}"
                 CTR_PROXY=$(get_fast_proxy "$cname" "$FOLDER_STR" "$CPID" "$PARENT_PID")
-                DEAD_NODES_LIST+=("$cname|$FOLDER_STR|$CTR_PROXY|$TOTAL_STR")
+                if [[ "$cname" =~ ^(tun|gluetun) ]]; then
+                    DEAD_NODES_LIST+=("${cname} (NoApp)|$FOLDER_STR|$CTR_PROXY|$TOTAL_STR")
+                else
+                    DEAD_NODES_LIST+=("$cname|$FOLDER_STR|$CTR_PROXY|$TOTAL_STR")
+                fi
             elif [ "$DIFF_RX" -gt 204 ] || [ "$DIFF_TX" -gt 614 ]; then
                 ((ACTIVE_CNT++))
             else
@@ -406,18 +418,17 @@ echo -e " ${BOLD}Live Kernel Drop/s  :${NC} NIC(rx_drop=${LIVE_RXD_S}/s tx_drop=
 echo -e " ${GREEN}Dang truyen (Active):${NC} $ACTIVE_CNT | ${CYAN}Cho task (Idle ESTAB > 0):${NC} $IDLE_CNT | ${RED}Mat ket noi (0_ESTAB):${NC} ${#DEAD_NODES_LIST[@]}"
 
 if [ ${#DEAD_NODES_LIST[@]} -gt 0 ]; then
-    echo -e "\n 🔴 ${RED}${BOLD}CAC NODE BI 0_ESTAB (CAN CHECK PROXY HOAC RESTART CAP TUN/APP):${NC}"
-    printf "${BOLD}%-22s | %-24s | %-54s | %-10s${NC}\n" "Container" "Thu Muc Cluster" "Dong Proxy" "Da Cay"
-    echo "------------------------------------------------------------------------------------------------------------------------"
+    echo -e "\n 🔴 ${RED}${BOLD}CAC NODE BI 0_ESTAB (HOAC TUN CHAY LE KHONG CO APP CON):${NC}"
+    printf "${BOLD}%-26s | %-24s | %-54s | %-10s${NC}\n" "Container" "Thu Muc Cluster" "Dong Proxy" "Da Cay"
+    echo "----------------------------------------------------------------------------------------------------------------------------"
     for item in "${DEAD_NODES_LIST[@]}"; do
         IFS="|" read -r d_name d_folder d_proxy d_total <<< "$item"
-        printf "%-22s | ${CYAN}%-24s${NC} | ${YELLOW}%-54s${NC} | ${RED}%-10s${NC}\n" "${d_name:0:21}" "${d_folder:0:23}" "$d_proxy" "$d_total"
+        printf "%-26s | ${CYAN}%-24s${NC} | ${YELLOW}%-54s${NC} | ${RED}%-10s${NC}\n" "${d_name:0:25}" "${d_folder:0:23}" "$d_proxy" "$d_total"
     done
 fi
 
 echo -e "\n${PURPLE}${BOLD}--- [6] DANH GIA CHUAN XAC KHA NANG CHAY PROXY & KHUYEN NGHI HUB ---${NC}"
 ISSUES=0
-# 6.1 Host CPU/RAM
 if awk -v w="$CPU_WAIT" -v s="$CPU_STEAL" -v r="$RAM_AVAIL" 'BEGIN{exit (w+0>10 || s+0>15 || r+0<300 ? 0 : 1)}'; then
     echo -e "  ${YELLOW}[CANH BAO]${NC} Tai nguyen Host cang: Wait=${CPU_WAIT}% Steal=${CPU_STEAL}% AvailRAM=${RAM_AVAIL}MB"
     ((ISSUES++))
@@ -425,7 +436,6 @@ else
     echo -e "  ${GREEN}[OK]${NC}       Host khoe (Idle=${CPU_IDLE}%, Wait=${CPU_WAIT}%, Steal=${CPU_STEAL}%, AvailRAM=${RAM_AVAIL}MB)"
 fi
 
-# 6.2 Live Congestion / Packet Drop
 if awk -v rt="$LIVE_RET_PCT" -v td="$LIVE_TXD_S" -v sd="$LIVE_SND_S" 'BEGIN{exit (rt+0>3.0 || td+0>5 || sd+0>5 ? 0 : 1)}'; then
     echo -e "  ${RED}[NGHEN]${NC}    Dang rot goi / gui lai cao: LiveRetrans=${LIVE_RET_PCT}%, tx_drop=${LIVE_TXD_S}/s, softnet_drop=${LIVE_SND_S}/s"
     ((ISSUES++))
@@ -433,7 +443,6 @@ else
     echo -e "  ${GREEN}[OK]${NC}       Duong truyen Live muot (LiveRetrans=${LIVE_RET_PCT}%, tx_drop=${LIVE_TXD_S}/s, softnet_drop=${LIVE_SND_S}/s, squeeze=${LIVE_SNS_S}/s)"
 fi
 
-# 6.3 Bandwidth Headroom
 if awk -v u="$UP_MBPS" -v cur="$LIVE_IF_TX" 'BEGIN{exit (u+0>0 && cur+0 > u*0.75 ? 0 : 1)}'; then
     echo -e "  ${YELLOW}[CANH BAO]${NC} Bang thong Upload sap bao hoa: Dang dung ${LIVE_IF_TX} / ${UP_MBPS} Mbps (>75%)"
     ((ISSUES++))
@@ -441,7 +450,6 @@ else
     echo -e "  ${GREEN}[OK]${NC}       Bang thong con du rong: Dang chay OUT ${LIVE_IF_TX} Mbps / Upload Edge ${UP_MBPS} Mbps"
 fi
 
-# 6.4 Conntrack / NAT / DNS / Container
 if [ "$IP_FW" -ne 1 ] 2>/dev/null || awk -v c="$CT_PCT" -v d="${DNS_MS:-0}" 'BEGIN{exit (c+0>75 || d+0>200 ? 0 : 1)}'; then
     echo -e "  ${YELLOW}[CANH BAO]${NC} Kiem tra Kernel NAT/DNS: ip_forward=${IP_FW}, Conntrack=${CT_PCT}%, DNS=${DNS_MS}ms"
     ((ISSUES++))
@@ -450,7 +458,7 @@ else
 fi
 
 if (( ${#DEAD_NODES_LIST[@]} > 0 )); then
-    echo -e "  ${YELLOW}[CANH BAO]${NC} Co ${#DEAD_NODES_LIST[@]} node bi 0_ESTAB (can kiem tra lai proxy/tun o muc [5])"
+    echo -e "  ${YELLOW}[CANH BAO]${NC} Co ${#DEAD_NODES_LIST[@]} node bi 0_ESTAB (hoac TUN khong co App con - xem muc [5])"
 else
     echo -e "  ${GREEN}[OK]${NC}       100% Container dang thong ket noi ESTAB ($ACTIVE_CNT Active + $IDLE_CNT Idle)"
 fi
