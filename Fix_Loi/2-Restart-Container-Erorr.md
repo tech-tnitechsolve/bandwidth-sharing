@@ -4,6 +4,12 @@
 curl -4 -fsSL --connect-timeout 5 -m 15 "https://raw.githubusercontent.com/tech-tnitechsolve/bandwidth-sharing/main/List_Proxy/fix_bandwidth.sh?v=$(date +%s)" -o fix_bandwidth.sh && sed -i 's/\r$//' fix_bandwidth.sh && chmod +x fix_bandwidth.sh && ./fix_bandwidth.sh
 ```
 
+# Khôi Phục lại Folder khi xóa nhầm
+
+```
+sudo ii-smart-heal --restore-missing
+```
+
 # Restart lại các Container Lỗi (ko ảnh hưởng tới các container đang chạy)
 
 ```
@@ -49,6 +55,8 @@ fi
 mkdir -p /etc/sysctl.d
 SYSCTL_F="/etc/sysctl.d/99-internetincome.conf"
 [ -f "$SYSCTL_F" ] || touch "$SYSCTL_F"
+[ -s "$SYSCTL_F" ] && [ "$(tail -c1 "$SYSCTL_F" 2>/dev/null | wc -l)" -eq 0 ] && echo "" >> "$SYSCTL_F"
+
 CPU_CNT=$(nproc 2>/dev/null || echo 1)
 if (( CPU_CNT <= 2 )); then T_BUDGET=800; T_BUDGET_US=6000; elif (( CPU_CNT <= 4 )); then T_BUDGET=1200; T_BUDGET_US=8000; else T_BUDGET=1600; T_BUDGET_US=8000; fi
 ZRAM_ON=0; swapon --show 2>/dev/null | grep -q zram && ZRAM_ON=1
@@ -120,7 +128,7 @@ if [ -w /sys/kernel/mm/transparent_hugepage/enabled ] && ! grep -q '\[never\]' /
   echo -e "  ${C_G}[FIXED]${C_0} THP -> never"
 fi
 
-# 1.5 Khoa APT timers & don tien trinh treo / shim mo coi
+# 1.5 Khoa APT timers & don tien trinh treo
 APT_NEED=0
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   for u in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
@@ -147,24 +155,6 @@ if [ ${#HUNG_PIDS[@]} -gt 0 ]; then
   echo -e "  ${C_G}[FIXED]${C_0} Da don ${#HUNG_PIDS[@]} tien trinh cron bi treo (>300s)"
 fi
 
-if command -v docker >/dev/null 2>&1; then
-  ALL_CIDS_F=$(mktemp); ORPHAN_SHIMS=()
-  if timeout 15 docker ps -aq --no-trunc 2>/dev/null > "$ALL_CIDS_F"; then
-    while read -r spid scmd; do
-      [[ "$scmd" == *"-namespace moby"* ]] || continue
-      scid=$(echo "$scmd" | grep -oE '[0-9a-f]{64}' | head -n1)
-      [[ -n "$scid" ]] && ! grep -q "^${scid}$" "$ALL_CIDS_F" && ORPHAN_SHIMS+=("$spid")
-    done < <(ps -eo pid=,args= 2>/dev/null | grep 'containerd-shim' | grep -v grep)
-  fi
-  rm -f "$ALL_CIDS_F"
-  if [ ${#ORPHAN_SHIMS[@]} -gt 0 ]; then
-    kill -9 "${ORPHAN_SHIMS[@]}" 2>/dev/null || true
-    echo -e "  ${C_G}[FIXED]${C_0} Da don ${#ORPHAN_SHIMS[@]} containerd-shim mo coi"
-  else
-    echo -e "  ${C_D}[SKIP]${C_0}  Khong co containerd-shim mo coi"
-  fi
-fi
-
 d_age=$(ps -C dockerd -o etimes= 2>/dev/null | awk 'NR==1{print $1+0}')
 c_age=$(ps -C containerd -o etimes= 2>/dev/null | awk 'NR==1{print $1+0}')
 if (( d_age > 0 && c_age > 0 )); then
@@ -176,16 +166,30 @@ if (( d_age > 0 && c_age > 0 )); then
   fi
 fi
 
-# 1.6 Cai dat engine SMARTHEAL V5.2 + Cron 24/7
-cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V5_2'
+# 1.6 Cai dat engine SMARTHEAL V6 (Auto-Orphan-Shim + Missing Folder Audit + --restore-missing + Trust-Safe)
+cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V6'
 #!/usr/bin/env bash
-# II_SMARTHEAL_V5.2 - Real-Time Progress + Fast Parallel Proxy Check + Trust-Safe + Bash5.1 Safe
+# II_SMARTHEAL_V6 - Unattended Cron 1h + Orphan Shim Clean + Missing Folder Audit & Restore + Trust-Safe
 set -o pipefail
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
 
 CRON_MODE=0
-[[ "${1:-}" == "--cron" ]] && CRON_MODE=1
+RESTORE_MISSING=0
+AUTO_YES=0
+for arg in "$@"; do
+  case "$arg" in
+    --cron)            CRON_MODE=1 ;;
+    --restore-missing) RESTORE_MISSING=1 ;;
+    -y|--yes)          AUTO_YES=1 ;;
+    -h|--help)
+      echo "Cach dung: sudo ii-smart-heal [--restore-missing] [-y] [--cron]"
+      echo "  (mac dinh)         Quet toan VPS, kiem tra proxy & cuu TUN/App treo (an toan 100%)"
+      echo "  --restore-missing  Khoi phuc folder bi xoa nham tu container dang chay (0% gian doan)"
+      echo "  -y, --yes          Tu dong xac nhan khi dung --restore-missing"
+      exit 0 ;;
+  esac
+done
 
 if (( CRON_MODE == 0 )) && [[ -t 1 ]]; then
   C_G='\033[1;32m'; C_R='\033[1;31m'; C_Y='\033[1;33m'; C_C='\033[1;36m'; C_0='\033[0m'
@@ -216,20 +220,42 @@ if ! flock -n 9; then
 fi
 
 say "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY SONG SONG & CUU TUN] ================${C_0}"
-say "  [1/4] Dang doc danh sach folder & metadata container..."
+say "  [1/4] Dang doc danh sach folder, process.pid & don shim mo coi..."
 
-declare -A KNOWN_DIR=()
+# Don containerd-shim moby mo coi co tuoi >= 300s (an toan tuyet doi, khong dung container moi tao)
+_cids_f=$(mktemp)
+if timeout 15 docker ps -aq --no-trunc 2>/dev/null > "$_cids_f" && [ -s "$_cids_f" ]; then
+  mapfile -t _oshims < <(ps -eo pid=,etimes=,args= 2>/dev/null | awk '$2+0 >= 300 && /containerd-shim/ && /-namespace moby/ && $0 !~ /awk/ {print $1 "|" $0}' | while IFS='|' read -r _sp _sc; do
+    _cid=$(echo "$_sc" | grep -oE '[0-9a-f]{64}' | head -n1)
+    [[ -n "$_cid" ]] && ! grep -q "^${_cid}$" "$_cids_f" && echo "$_sp"
+  done)
+  if (( ${#_oshims[@]} > 0 )); then
+    kill -9 "${_oshims[@]}" 2>/dev/null || true
+    say "  -> [AUTO-CLEAN] Da don ${#_oshims[@]} containerd-shim mo coi (>300s)"
+  fi
+fi
+rm -f "$_cids_f"
+
+declare -A KNOWN_DIR=() BUSY_DIRS=()
 while IFS= read -r cfile; do
   d=$(dirname "$cfile")
+  # Kiem tra xem internetIncome.sh co dang thao tac trong thu muc nay khong
+  if [ -f "$d/process.pid" ]; then
+    ii_pid=$(cat "$d/process.pid" 2>/dev/null || true)
+    if [[ "$ii_pid" =~ ^[0-9]+$ ]] && kill -0 "$ii_pid" 2>/dev/null; then
+      BUSY_DIRS["$d"]=1
+    fi
+  fi
   while IFS= read -r cn || [[ -n "$cn" ]]; do
     cn="${cn//$'\r'/}"
     [[ -n "$cn" ]] && KNOWN_DIR["$cn"]="$d"
   done < "$cfile"
-done < <(find /root /home /opt /srv /mnt /data -maxdepth 6 \
+done < <(find /root /home /opt /srv /mnt /data -maxdepth 7 \
   \( -name chromedata -o -name firefoxdata -o -name custom-chrome-data -o -name custom-firefox-data -o -name bitping-data -o -name mysterium-data -o -name .git \) -prune -o \
   -name "containernames.txt" -type f -print 2>/dev/null || true)
 
-declare -A C_ID=() C_PID=() C_ST=() C_NET=() C_IMG=() C_START=() C_EPOCH=() C_RPOL=() TUN_APPS=() TUN_APP_CNT=() TUN_BY_ID=() APP_PARENT_TUN=() TUN_PROXY_RAW=()
+declare -A C_ID=() C_PID=() C_ST=() C_NET=() C_IMG=() C_START=() C_EPOCH=() C_RPOL=() C_MDIR=()
+declare -A TUN_APPS=() TUN_APP_CNT=() TUN_BY_ID=() APP_PARENT_TUN=() TUN_PROXY_RAW=()
 ALL_CIDS=(); TUN_NAMES=(); ALL_NON_TUN=(); NEED_META_CIDS=(); NEED_PID_CIDS=()
 NOW_TS=$(date +%s)
 
@@ -261,32 +287,51 @@ done < <(timeout 20 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Imag
 DOCKER_ROOT=$(timeout 5 docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo "/var/lib/docker")
 DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
 if command -v python3 >/dev/null 2>&1 && [ -d "${DOCKER_ROOT}/containers" ]; then
-  while IFS='|' read -r cname cnet cstart cep rpol; do
+  META_IN_F=$(mktemp)
+  printf '%s\n' "${ALL_CIDS[@]}" > "$META_IN_F"
+  while IFS='|' read -r cname cnet cstart cep rpol mdir; do
     [[ -z "$cname" ]] && continue
     cname="${cname#/}"
-    C_NET["$cname"]="$cnet"; C_START["$cname"]="$cstart"; C_EPOCH["$cname"]="${cep:-0}"; C_RPOL["$cname"]="$rpol"
-  done < <(printf "%s\n" "${ALL_CIDS[@]}" | python3 -c "
+    C_NET["$cname"]="$cnet"; C_START["$cname"]="$cstart"; C_EPOCH["$cname"]="${cep:-0}"; C_RPOL["$cname"]="$rpol"; C_MDIR["$cname"]="$mdir"
+  done < <(python3 - "$DOCKER_ROOT" "$META_IN_F" <<'PY_META'
 import json, sys, os, calendar, time
-root = sys.argv[1]
-for line in sys.stdin:
-    cid = line.strip()
-    if not cid: continue
-    c2 = os.path.join(root, 'containers', cid, 'config.v2.json')
-    hc = os.path.join(root, 'containers', cid, 'hostconfig.json')
-    try:
-        with open(c2) as f: d2 = json.load(f)
-        with open(hc) as f: dh = json.load(f)
-        st = d2.get('State') or {}
-        rp = dh.get('RestartPolicy') or {}
-        sa = st.get('StartedAt') or ''
-        ep = 0
-        if sa.endswith('Z') and not sa.startswith('0001-'):
-            try: ep = int(calendar.timegm(time.strptime(sa[:19], '%Y-%m-%dT%H:%M:%S')))
-            except Exception: ep = 0
-        print(f\"{d2.get('Name','')}|{dh.get('NetworkMode','')}|{sa}|{ep}|{rp.get('Name','')}\")
-    except Exception:
-        pass
-" "$DOCKER_ROOT")
+root, in_f = sys.argv[1], sys.argv[2]
+with open(in_f) as mf:
+    for line in mf:
+        cid = line.strip()
+        if not cid: continue
+        c2 = os.path.join(root, 'containers', cid, 'config.v2.json')
+        hc = os.path.join(root, 'containers', cid, 'hostconfig.json')
+        try:
+            with open(c2) as f: d2 = json.load(f)
+            with open(hc) as f: dh = json.load(f)
+            st = d2.get('State') or {}
+            rp = dh.get('RestartPolicy') or {}
+            sa = st.get('StartedAt') or ''
+            ep = 0
+            if sa.endswith('Z') and not sa.startswith('0001-'):
+                try: ep = int(calendar.timegm(time.strptime(sa[:19], '%Y-%m-%dT%H:%M:%S')))
+                except Exception: ep = 0
+            mdir = ''
+            mps = d2.get('MountPoints') or {}
+            for dst, mp in mps.items():
+                src = (mp or {}).get('Source') or ''
+                if not src: continue
+                if dst == '/.config/traffmonetizer' and '/traffmonetizerdata/' in src:
+                    mdir = src.split('/traffmonetizerdata/')[0]; break
+                if dst == '/etc/resolv.conf' and src.endswith('/resolv.conf'):
+                    mdir = os.path.dirname(src)
+            if not mdir:
+                for b in dh.get('Binds') or []:
+                    s = str(b).split(':')[0]
+                    if '/traffmonetizerdata/' in s:
+                        mdir = s.split('/traffmonetizerdata/')[0]; break
+            print(f"{d2.get('Name','')}|{dh.get('NetworkMode','')}|{sa}|{ep}|{rp.get('Name','')}|{mdir}")
+        except Exception:
+            pass
+PY_META
+  )
+  rm -f "$META_IN_F"
   for cname in "${!C_ST[@]}"; do [[ -z "${C_START[$cname]+_}" ]] && NEED_META_CIDS+=("${C_ID[$cname]}"); done
 else
   NEED_META_CIDS=("${ALL_CIDS[@]}")
@@ -305,30 +350,9 @@ fi
 
 for t in "${TUN_NAMES[@]}"; do TUN_BY_ID["${C_ID[$t]}"]="$t"; done
 
-APP_NAMES=(); SKIP_UNRELATED=0
-for a in "${ALL_NON_TUN[@]}"; do
-  netm="${C_NET[$a]:-}"; matched_tun=""
-  if [[ "$netm" == container:* ]]; then
-    p="${netm#container:}"
-    if [[ -n "${TUN_APPS[$p]+_}" ]]; then matched_tun="$p"
-    elif [[ -n "${TUN_BY_ID[$p]:-}" ]]; then matched_tun="${TUN_BY_ID[$p]}"; fi
-  fi
-  if [[ -n "$matched_tun" ]]; then
-    APP_NAMES+=("$a"); APP_PARENT_TUN["$a"]="$matched_tun"
-    TUN_APPS["$matched_tun"]+="${TUN_APPS[$matched_tun]:+ }$a"
-    TUN_APP_CNT["$matched_tun"]=$(( ${TUN_APP_CNT[$matched_tun]:-0} + 1 ))
-  elif (( ${#KNOWN_DIR[@]} > 0 )) && [[ -n "${KNOWN_DIR[$a]:-}" ]]; then
-    APP_NAMES+=("$a")
-  else
-    SKIP_UNRELATED=$((SKIP_UNRELATED + 1))
-  fi
-done
-
-say "  [2/4] Da nap ${#ALL_CIDS[@]} containers (${#TUN_NAMES[@]} TUN | ${#APP_NAMES[@]} App). Dang quet kernel socket..."
-
 is_sensitive_app() {
   case "${1,,}${2,,}" in
-    *honey*|*pawns*|*packetstream*|*packetshare*|*earnfm*|*earnapp*|*depinext*|*ebesucher*|*adnade*|*grass*|*gradient*|*nodepay*|*dawn*|*titan*|*uprock*|*customchrome*|*customfirefox*)
+    *honey*|*pawns*|*packetstream*|*packetshare*|*earnfm*|*earnapp*|*depinext*|*ebesucher*|*adnade*|*grass*|*gradient*|*nodepay*|*dawn*|*titan*|*uprock*|*customchrome*|*customfirefox*|*repocket*|*wipter*)
       return 0 ;;
   esac
   return 1
@@ -360,6 +384,201 @@ count_netns_estab() {
   (( ${#files[@]} == 0 )) && { echo 0; return; }
   awk 'FNR>1 && $4=="01" && $3 !~ /^(0100007F|00000000000000000000000001000000|0000000000000000FFFF00000100007F):/ {c++} END{print c+0}' "${files[@]}" 2>/dev/null || echo 0
 }
+
+# Phat hien container InternetIncome bi mat thu muc (Ngoai luong)
+declare -A MISS_PREF_DIR=() MISS_PREF_CNT=() MISS_PREF_RUN=() MISS_PREF_ESTAB=()
+APP_NAMES=(); SKIP_UNRELATED=0; SKIP_BUSY_FOLDER=0
+
+for a in "${ALL_NON_TUN[@]}"; do
+  netm="${C_NET[$a]:-}"; matched_tun=""
+  if [[ "$netm" == container:* ]]; then
+    p="${netm#container:}"
+    if [[ -n "${TUN_APPS[$p]+_}" ]]; then matched_tun="$p"
+    elif [[ -n "${TUN_BY_ID[$p]:-}" ]]; then matched_tun="${TUN_BY_ID[$p]}"; fi
+  fi
+
+  # Bo qua an toan neu thu muc dang co internetIncome.sh chay
+  adir="${KNOWN_DIR[$a]:-${KNOWN_DIR[$matched_tun]:-}}"
+  if [[ -n "$adir" && -n "${BUSY_DIRS[$adir]:-}" ]]; then
+    SKIP_BUSY_FOLDER=$((SKIP_BUSY_FOLDER + 1))
+    continue
+  fi
+
+  if [[ -n "$matched_tun" ]]; then
+    APP_NAMES+=("$a"); APP_PARENT_TUN["$a"]="$matched_tun"
+    TUN_APPS["$matched_tun"]+="${TUN_APPS[$matched_tun]:+ }$a"
+    if [[ "${C_ST[$a]:-}" == "running" ]]; then
+      TUN_APP_CNT["$matched_tun"]=$(( ${TUN_APP_CNT[$matched_tun]:-0} + 1 ))
+    fi
+  elif (( ${#KNOWN_DIR[@]} > 0 )) && [[ -n "${KNOWN_DIR[$a]:-}" ]]; then
+    APP_NAMES+=("$a")
+  else
+    SKIP_UNRELATED=$((SKIP_UNRELATED + 1))
+    if [[ "$a" =~ ^([a-z0-9]+)([a-f0-9]{32})([0-9]+)$ ]]; then
+      _pref="${BASH_REMATCH[2]}"
+      MISS_PREF_CNT["$_pref"]=$(( ${MISS_PREF_CNT[$_pref]:-0} + 1 ))
+      [[ -n "${C_MDIR[$a]:-}" && -z "${MISS_PREF_DIR[$_pref]:-}" ]] && MISS_PREF_DIR["$_pref"]="${C_MDIR[$a]}"
+      if [[ "${C_ST[$a]:-}" == "running" ]]; then
+        MISS_PREF_RUN["$_pref"]=$(( ${MISS_PREF_RUN[$_pref]:-0} + 1 ))
+        if (( $(count_netns_estab "${C_PID[$a]:-0}") > 0 )); then
+          MISS_PREF_ESTAB["$_pref"]=$(( ${MISS_PREF_ESTAB[$_pref]:-0} + 1 ))
+        fi
+      fi
+    fi
+  fi
+done
+
+# Quet them các TUN mo coi khong con app hoac thieu folder
+if (( ${#KNOWN_DIR[@]} > 0 )); then
+  for cname in "${!C_ST[@]}"; do
+    [[ "$cname" =~ ^(tun|hev|socks5)([a-f0-9]{32})([0-9]+)$ ]] || continue
+    [[ -n "${KNOWN_DIR[$cname]:-}" ]] && continue
+    _pref="${BASH_REMATCH[2]}"
+    [[ -n "${C_MDIR[$cname]:-}" && -z "${MISS_PREF_DIR[$_pref]:-}" ]] && MISS_PREF_DIR["$_pref"]="${C_MDIR[$cname]}"
+    [[ -z "${MISS_PREF_CNT[$_pref]:-}" ]] && MISS_PREF_CNT["$_pref"]=0
+  done
+fi
+
+# Che do --restore-missing: Khoi phuc toan ven folder bi xoa nham (0% gian doan container)
+if (( RESTORE_MISSING == 1 )); then
+  RESTORE_PREFS=()
+  for _p in "${!MISS_PREF_CNT[@]}"; do
+    if (( ${MISS_PREF_RUN[$_p]:-0} > 0 )) && [[ -n "${MISS_PREF_DIR[$_p]:-}" ]]; then
+      RESTORE_PREFS+=("$_p")
+    fi
+  done
+  if (( ${#RESTORE_PREFS[@]} == 0 )); then
+    echo -e "${C_G}[OK] Khong co cum container song nao bi mat folder tren o dia.${C_0}"
+    exit 0
+  fi
+  echo -e "\n${C_Y}================ [CHE DO KHOI PHUC FOLDER BI XOA NHAM] ================${C_0}"
+  for _p in "${RESTORE_PREFS[@]}"; do
+    echo -e "  [+] Prefix=${_p} | App running=${MISS_PREF_RUN[$_p]:-0} (ESTAB=${MISS_PREF_ESTAB[$_p]:-0}) -> ${C_C}${MISS_PREF_DIR[$_p]}${C_0}"
+  done
+  if (( AUTO_YES != 1 )); then
+    read -r -p "Xac nhan khoi phuc cac folder tren (khong restart container)? (y/N): " _ans </dev/tty
+    case "$_ans" in y|Y|yes|YES) ;; *) echo "Da huy."; exit 0 ;; esac
+  fi
+
+  SAMPLE_II=""
+  for _cand in "${KNOWN_DIR[@]}"; do
+    [ -f "$_cand/internetIncome.sh" ] && { SAMPLE_II="$_cand/internetIncome.sh"; break; }
+  done
+  if [ -z "$SAMPLE_II" ]; then
+    SAMPLE_II=$(find /home /root /opt -maxdepth 4 -name "internetIncome.sh" -type f 2>/dev/null | head -n1 || true)
+  fi
+
+  PREF_LIST_F=$(mktemp)
+  printf '%s\n' "${RESTORE_PREFS[@]}" > "$PREF_LIST_F"
+  python3 - "$PREF_LIST_F" "$SAMPLE_II" <<'PY_RESTORE'
+import json, os, shutil, subprocess, sys, pwd
+
+pref_f, sample_ii = sys.argv[1], sys.argv[2]
+with open(pref_f) as f:
+    prefixes = [x.strip() for x in f if x.strip()]
+
+for pref in prefixes:
+    cids = subprocess.check_output(["docker", "ps", "-aq", "--no-trunc", "--filter", f"name={pref}"], text=True).split()
+    if not cids: continue
+    items = json.loads(subprocess.check_output(["docker", "inspect", "--type", "container"] + cids, text=True))
+
+    tuns, apps = {}, {}
+    base_dir, need_resolv = "", False
+    for d in items:
+        name = d["Name"].lstrip("/")
+        if name.startswith("tun" + pref):
+            try: tuns[int(name[len("tun" + pref):])] = d
+            except Exception: pass
+        elif name.startswith("traffmon" + pref):
+            try: apps[int(name[len("traffmon" + pref):])] = d
+            except Exception: pass
+            for m in d.get("Mounts") or []:
+                if m.get("Destination") == "/.config/traffmonetizer" and "/traffmonetizerdata/" in m.get("Source", ""):
+                    base_dir = m["Source"].split("/traffmonetizerdata/")[0]
+                if m.get("Destination") == "/etc/resolv.conf":
+                    need_resolv = True
+
+    if not base_dir:
+        print(f"[SKIP] Khong xac dinh duoc thu muc goc cho {pref}"); continue
+    if os.path.isfile(os.path.join(base_dir, "containernames.txt")):
+        print(f"[SKIP] Da ton tai containernames.txt tai {base_dir}"); continue
+
+    os.makedirs(os.path.join(base_dir, "traffmonetizerdata"), exist_ok=True)
+    indices = sorted(set(tuns.keys()) | set(apps.keys()))
+    proxies_out, cnames_out = [], []
+    token, dev_base, use_doh, use_tun2proxy = "", "ubuntu", "true", "true"
+
+    for idx in indices:
+        if idx in tuns:
+            td = tuns[idx]
+            cnames_out.append(td["Name"].lstrip("/"))
+            args = td.get("Args") or []
+            img = (td.get("Config") or {}).get("Image", "")
+            if "tun2proxy" not in img: use_tun2proxy = "false"
+            pr = ""
+            for i, a in enumerate(args):
+                if a == "--proxy" and i + 1 < len(args): pr = args[i + 1]
+                elif a.startswith("--proxy="): pr = a.split("=", 1)[1]
+                elif a == "--dns" and i + 1 < len(args): use_doh = "true" if args[i + 1] == "over-tcp" else "false"
+            if not pr:
+                for env in (td.get("Config") or {}).get("Env") or []:
+                    if env.startswith("PROXY="): pr = env.split("=", 1)[1]
+            if pr: proxies_out.append(pr)
+            for m in td.get("Mounts") or []:
+                if m.get("Destination") == "/etc/resolv.conf": need_resolv = True
+
+        if idx in apps:
+            ad = apps[idx]
+            cnames_out.append(ad["Name"].lstrip("/"))
+            args = ad.get("Args") or []
+            for i, a in enumerate(args):
+                if a == "--token" and i + 1 < len(args): token = args[i + 1]
+                elif a == "--device-name" and i + 1 < len(args):
+                    dn = args[i + 1]
+                    if dn.endswith(str(idx)) and dev_base == "ubuntu":
+                        dev_base = dn[:-len(str(idx))]
+            pid = (ad.get("State") or {}).get("Pid") or 0
+            data_dir = os.path.join(base_dir, "traffmonetizerdata", f"data{idx}")
+            os.makedirs(data_dir, exist_ok=True)
+            if pid > 0:
+                live_cfg = f"/proc/{pid}/root/.config/traffmonetizer"
+                if os.path.isdir(live_cfg):
+                    subprocess.run(["cp", "-a", live_cfg + "/.", data_dir + "/"], check=False)
+            os.chmod(data_dir, 0o777)
+
+    with open(os.path.join(base_dir, "connection_state.txt"), "w") as f:
+        f.write(f"{pref}\nPROXY_ENABLED\n")
+    with open(os.path.join(base_dir, "containernames.txt"), "w") as f:
+        f.write("\n".join(cnames_out) + "\n")
+    with open(os.path.join(base_dir, "proxies.txt"), "w") as f:
+        f.write("\n".join(proxies_out) + "\n")
+    if need_resolv:
+        with open(os.path.join(base_dir, "resolv.conf"), "w") as f:
+            f.write("nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 1.1.1.1\nnameserver 1.0.0.1\n")
+    with open(os.path.join(base_dir, "properties.conf"), "w") as f:
+        f.write(f"DEVICE_NAME='{dev_base}'\nTRAFFMONETIZER_TOKEN={token}\nAUTO_UPDATE_CONTAINERS=false\nUSE_DIRECT_CONNECTION=false\nUSE_PROXIES=true\nUSE_VPNS=false\nUSE_MULTI_IP=false\nUSE_SOCKS5_DNS=false\nUSE_DNS_OVER_HTTPS={use_doh}\nUSE_DNSCRYPT=false\nUSE_DNS_CACHE=true\nUSE_DOCKER_EMBEDDED_DNS=false\nUSE_TUN2PROXY={use_tun2proxy}\nUSE_CUSTOM_NETWORK=false\nENABLE_LOGS=false\nUSE_DOCKER_INIT=false\nDELAY_BETWEEN_CONTAINER=1\nVALIDATE_PROXIES=true\n")
+    if sample_ii and os.path.isfile(sample_ii):
+        dst_ii = os.path.join(base_dir, "internetIncome.sh")
+        shutil.copy2(sample_ii, dst_ii)
+        os.chmod(dst_ii, 0o755)
+
+    parts = base_dir.strip("/").split("/")
+    if len(parts) >= 2 and parts[0] == "home":
+        try:
+            u = pwd.getpwnam(parts[1])
+            parent_dir = "/" + "/".join(parts[:3]) if len(parts) >= 3 else base_dir
+            subprocess.run(["chown", "-R", f"{u.pw_uid}:{u.pw_gid}", parent_dir], check=False)
+        except Exception:
+            pass
+    subprocess.run(["chmod", "-R", "777", os.path.join(base_dir, "traffmonetizerdata")], check=False)
+    print(f"[OK] Da khoi phuc: {base_dir} ({len(proxies_out)} proxies, {len(cnames_out)} containers)")
+PY_RESTORE
+  rm -f "$PREF_LIST_F"
+  echo -e "${C_G}=== HOAN TAT KHOI PHUC! Chay lai 'sudo ii-smart-heal' de kiem tra tong the. ===${C_0}"
+  exit 0
+fi
+
+say "  [2/4] Da nap ${#ALL_CIDS[@]} containers (${#TUN_NAMES[@]} TUN | ${#APP_NAMES[@]} App). Dang quet kernel socket..."
 
 count_app_estab() {
   local cname="$1" pid="$2" pt="${3:-}"
@@ -479,6 +698,7 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
       ep=$(timeout 3 docker exec "$tn" sh -c "grep -m1 -- '--proxy ' entrypoint.sh 2>/dev/null | sed 's/.*--proxy[[:space:]]*//;s/[[:space:]\\\\]*$//'" 2>/dev/null || true)
       [[ -n "$ep" ]] && pr="$ep"
     fi
+    pr="${pr#"${pr%%[![:space:]]*}"}"; pr="${pr%"${pr##*[![:space:]]}"}"
     TUN_PROXY_RAW["$tn"]="$pr"
   }
 
@@ -527,7 +747,7 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
       return
     fi
 
-    if [[ "$pr" == *"@"* ]] && command -v curl >/dev/null 2>&1; then
+    if [[ "$pr" == *"@"* && "$pr" =~ ^(http|https|socks4|socks4a|socks5|socks5h):// ]] && command -v curl >/dev/null 2>&1; then
       pr_test="$pr"
       [[ "$pr_test" == socks5://* ]] && pr_test="socks5h://${pr_test#socks5://}"
       http_code=$(curl -4 -s -o /dev/null -w "%{http_code}" --connect-timeout 2 -m 3 --proxy "$pr_test" "http://cp.cloudflare.com/generate_204" 2>/dev/null) && rc=0 || rc=$?
@@ -603,7 +823,20 @@ for a in "${CANDIDATE_APPS[@]}"; do
       fi
     fi
 
-    if ! tun_has_interface "$pt" || { [[ -z "${TUN_HAS_HEALTHY[$pt]:-}" ]] && [[ -z "${TUN_HAS_SENSITIVE_RUNNING[$pt]:-}" ]]; }; then
+    # Tuyet doi KHONG restart TUN neu co app nhay cam dang chay chung tren TUN do
+    if [[ -n "${TUN_HAS_SENSITIVE_RUNNING[$pt]:-}" ]]; then
+      if tun_has_interface "$pt"; then
+        if [[ -z "${APPS_ONLY_SET[$a]:-}" ]]; then
+          APPS_ONLY_SET["$a"]=1; APPS_ONLY+=("$a"); RECOVERED_TARGETS+=("$a")
+        fi
+      else
+        TRUST_ALERTS+=("${KNOWN_DIR[$a]:-?} | $a (mat tun0 nhung $pt dung chung app nhay cam -> giu Trust)")
+        SKIP_GUARD=$((SKIP_GUARD + 1))
+      fi
+      continue
+    fi
+
+    if ! tun_has_interface "$pt" || [[ -z "${TUN_HAS_HEALTHY[$pt]:-}" ]]; then
       if [[ -z "${TUNS_RESTART_SET[$pt]:-}" ]]; then
         TUNS_RESTART_SET["$pt"]=1; TUNS_TO_RESTART+=("$pt")
         for sibling in ${TUN_APPS[$pt]:-}; do
@@ -628,11 +861,18 @@ done
 
 say "\n${C_C}--- [4/4] TONG HOP PHAN TICH ---${C_0}"
 say " ${C_G}✔ Node dang chay tot (Giu nguyen 100%)          :${C_0} ${HEALTHY_BEFORE}"
-say " ${C_Y}⏸ Bo qua (Trust/Restart=no/<120s/Cooldown)       :${C_0} $((SKIP_GUARD + SKIP_NEW + SKIP_COOLDOWN)) (CD=${SKIP_COOLDOWN}, Ngoai luong=${SKIP_UNRELATED})"
+say " ${C_Y}⏸ Bo qua (Trust/Restart=no/<120s/Cooldown/Busy)  :${C_0} $((SKIP_GUARD + SKIP_NEW + SKIP_COOLDOWN + SKIP_BUSY_FOLDER)) (CD=${SKIP_COOLDOWN}, Busy=${SKIP_BUSY_FOLDER}, Ngoai luong=${SKIP_UNRELATED})"
 say " ${C_R}✖ Node Proxy LOI/HET DATA (BO QUA KHONG RESTART):${C_0} ${DEAD_PROXY_COUNT}"
 say " ${C_C}↻ Node Proxy SONG can cuu (TUN treo DNS/Lech)   :${C_0} ${#RECOVERED_TARGETS[@]} App (Lech netns: ${DESYNC_COUNT} | Kem ${#TUNS_TO_RESTART[@]} TUN treo)"
 
 if (( CRON_MODE == 0 )); then
+  if (( ${#MISS_PREF_CNT[@]} > 0 )); then
+    echo -e "\n${C_Y}--- [MISSING FOLDER AUDIT] Phat hien Container InternetIncome mat Folder tren o dia ---${C_0}"
+    for _p in "${!MISS_PREF_CNT[@]}"; do
+      echo -e "  ${C_Y}[!]${C_0} Prefix=${_p} | Running=${MISS_PREF_RUN[$_p]:-0}/${MISS_PREF_CNT[$_p]:-0} (ESTAB=${MISS_PREF_ESTAB[$_p]:-0}) -> ${C_C}${MISS_PREF_DIR[$_p]:-(Khong ro duong dan)}${C_0}"
+    done
+    echo -e "  ${C_G}-> Neu bi xoa nham, chay lenh sau de khoi phuc (0% gian doan): sudo ii-smart-heal --restore-missing${C_0}"
+  fi
   if (( ${#TRUST_ALERTS[@]} > 0 )); then
     echo -e "\n${C_Y}--- [TRUST AUDIT] Canh bao App nhay cam can kiem tra tay (KHONG TU RESTART) ---${C_0}"
     printf '  [!] %s\n' "${TRUST_ALERTS[@]}"
@@ -774,7 +1014,7 @@ for r in "${RECOVERED_TARGETS[@]}"; do
 done
 
 if (( CRON_MODE == 1 )); then
-  echo "[$(date '+%F %T')] [SMARTHEAL] TUN_restarted=${#TUNS_TO_RESTART[@]} | Recovered=${rec_ok}/${#RECOVERED_TARGETS[@]} | Failed=${rec_fail} | DeadProxy=${DEAD_PROXY_COUNT} | CollateralErr=${collateral_err}"
+  echo "[$(date '+%F %T')] [SMARTHEAL] TUN_restarted=${#TUNS_TO_RESTART[@]} | Recovered=${rec_ok}/${#RECOVERED_TARGETS[@]} | Failed=${rec_fail} | DeadProxy=${DEAD_PROXY_COUNT} | MissingFolders=${#MISS_PREF_CNT[@]} | CollateralErr=${collateral_err}"
   exit 0
 fi
 
@@ -795,14 +1035,14 @@ if (( rec_fail > 0 )); then
       if [[ "$t_code" =~ ^(200|204)$ ]]; then
         echo -e "  ${C_Y}-> Mau $sr: tun0 ra mang OK (HTTP=$t_code) -> Do Token/Server App tu choi IP!${C_0}"
       else
-        echo -e "  ${C_R}-> Mau $sr: tun0 loi DNS/ket noi (HTTP=$t_code) -> Thu tat USE_DNS_OVER_HTTPS=false trong properties.conf!${C_0}"
+        echo -e "  ${C_R}-> Mau $sr: tun0 loi DNS/ket noi (HTTP=$t_code) -> Kiem tra lai proxy/DNS!${C_0}"
       fi
     fi
   done
 else
   echo -e "\n${C_G}=== HOAN HAO! 100% NODE PROXY LIVE DA KET NOI & CHAY ON DINH! ===${C_0}\n"
 fi
-EOF_SMARTHEAL_V5_2
+EOF_SMARTHEAL_V6
 
 chmod +x /usr/local/bin/ii-smart-heal.sh
 ln -sf /usr/local/bin/ii-smart-heal.sh /usr/bin/ii-smart-heal
@@ -812,22 +1052,22 @@ if [ ! -f "$CRON_F" ] && [ -d /etc/cron.d ]; then
   cat > "$CRON_F" <<'EOF_CRON_INIT'
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-20 */2 * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1
+20 * * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1
 EOF_CRON_INIT
   chmod 644 "$CRON_F"
-  echo -e "  ${C_G}[FIXED]${C_0} Da tao moi cron auto-heal 24/7 (2h/lan)"
+  echo -e "  ${C_G}[FIXED]${C_0} Da tao moi cron auto-heal 24/7 (1h/lan)"
 elif [ -f "$CRON_F" ]; then
   if grep -q "ii-smart-heal.sh" "$CRON_F"; then
-    if ! grep -q "ii-smart-heal.sh --cron" "$CRON_F"; then
-      sed -i 's|.*ii-smart-heal.sh.*|20 */2 * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>\&1|' "$CRON_F"
-      echo -e "  ${C_G}[FIXED]${C_0} Da cap nhat cron ii-smart-heal.sh --cron (2h/lan)"
+    if ! grep -q '^20 \* \* \* \* root /usr/local/bin/ii-smart-heal\.sh --cron' "$CRON_F"; then
+      sed -i 's|.*ii-smart-heal.sh.*|20 * * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>\&1|' "$CRON_F"
+      echo -e "  ${C_G}[FIXED]${C_0} Da cap nhat cron ii-smart-heal.sh --cron (1h/lan)"
     else
-      echo -e "  ${C_D}[SKIP]${C_0}  Cron ii-smart-heal.sh --cron da san sang"
+      echo -e "  ${C_D}[SKIP]${C_0}  Cron ii-smart-heal.sh --cron (1h/lan) da san sang"
     fi
   else
-    echo "20 */2 * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1" >> "$CRON_F"
+    echo "20 * * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1" >> "$CRON_F"
     chmod 644 "$CRON_F"
-    echo -e "  ${C_G}[FIXED]${C_0} Da bat tu dong cuu TUN treo 24/7 trong cron (2h/lan)"
+    echo -e "  ${C_G}[FIXED]${C_0} Da bat tu dong cuu TUN treo 24/7 trong cron (1h/lan)"
   fi
 fi
 
