@@ -7,7 +7,7 @@ curl -4 -fsSL --connect-timeout 5 -m 15 "https://raw.githubusercontent.com/tech-
 # Restart lại các Container Lỗi (ko ảnh hưởng tới các container đang chạy)
 
 ```
-sudo bash <<'II_MASTER_OPTIMIZE_HEAL_V3'
+sudo bash <<'II_MASTER_OPTIMIZE_HEAL_V4'
 set +u
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
@@ -30,7 +30,7 @@ else
   echo -e "  ${C_D}[SKIP]${C_0}  /etc/gai.conf da uu tien IPv4"
 fi
 
-# 1.2 Kiem tra DNS Direct (canh bao neu con 127.0.0.53)
+# 1.2 Kiem tra DNS Direct
 if grep -qE '^nameserver[[:space:]]+127\.0\.0\.53' /etc/resolv.conf 2>/dev/null; then
   echo -e "  ${C_Y}[WARN]${C_0}  /etc/resolv.conf dang dung 127.0.0.53 (systemd-resolved de drop UDP DNS)"
 fi
@@ -140,10 +140,10 @@ if command -v docker >/dev/null 2>&1; then
   fi
 fi
 
-# 1.6 Cai dat & Chay ngay SMARTHEAL V3
-cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V3'
+# 1.6 Cai dat & Chay ngay SMARTHEAL V4 (Nha trang thai real-time + check song song 8 luong)
+cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V4'
 #!/usr/bin/env bash
-# II_SMARTHEAL_V3 - Trust-Safe TUN/App Recovery + 2-Layer Proxy Verification + Cooldown
+# II_SMARTHEAL_V4 - Real-Time Progress + Fast Parallel Proxy Check + Trust-Safe Recovery
 set -uo pipefail
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
@@ -165,6 +165,9 @@ if ! flock -n 9; then
   exit 0
 fi
 
+echo -e "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY SONG SONG & CUU TUN] ================${C_0}"
+echo "  [1/4] Dang doc danh sach folder & metadata container..."
+
 declare -A KNOWN_DIR
 while IFS= read -r cfile; do
   d=$(dirname "$cfile")
@@ -176,9 +179,7 @@ done < <(find /root /home /opt /srv /mnt /data -maxdepth 6 \
   \( -name chromedata -o -name firefoxdata -o -name custom-chrome-data -o -name custom-firefox-data -o -name bitping-data -o -name mysterium-data -o -name .git \) -prune -o \
   -name "containernames.txt" -type f -print 2>/dev/null || true)
 
-echo -e "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY 2 LOP & CUU TUN TREO] ================${C_0}"
-
-declare -A C_ID C_PID C_ST C_NET C_IMG C_START C_RPOL TUN_APPS TUN_BY_ID APP_PARENT_TUN TUN_PROXY_RAW
+declare -A C_ID C_PID C_ST C_NET C_IMG C_START C_EPOCH C_RPOL TUN_APPS TUN_APP_CNT TUN_BY_ID APP_PARENT_TUN TUN_PROXY_RAW
 ALL_CIDS=(); TUN_NAMES=(); ALL_NON_TUN=(); NEED_META_CIDS=(); NEED_PID_CIDS=()
 NOW_TS=$(date +%s)
 
@@ -198,24 +199,24 @@ while IFS='|' read -r cid cname cimg cst; do
     continue
   elif [[ "$cname" =~ ^(tun|hev|socks5) ]]; then
     if (( ${#KNOWN_DIR[@]} == 0 )) || [[ -n "${KNOWN_DIR[$cname]:-}" ]]; then
-      TUN_NAMES+=("$cname"); TUN_APPS["$cname"]=""
+      TUN_NAMES+=("$cname"); TUN_APPS["$cname"]=""; TUN_APP_CNT["$cname"]=0
     fi
   else
     ALL_NON_TUN+=("$cname")
   fi
 done < <(timeout 20 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}' 2>/dev/null || true)
 
-(( ${#ALL_CIDS[@]} == 0 )) && { echo "Khong tim thay container nao tren VPS."; exit 0; }
+(( ${#ALL_CIDS[@]} == 0 )) && { echo "  -> Khong tim thay container nao tren VPS."; exit 0; }
 
 DOCKER_ROOT=$(timeout 5 docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo "/var/lib/docker")
 DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
 if command -v python3 >/dev/null 2>&1 && [ -d "${DOCKER_ROOT}/containers" ]; then
-  while IFS='|' read -r cname cnet cstart rpol; do
+  while IFS='|' read -r cname cnet cstart cep rpol; do
     [[ -z "$cname" ]] && continue
     cname="${cname#/}"
-    C_NET["$cname"]="$cnet"; C_START["$cname"]="$cstart"; C_RPOL["$cname"]="$rpol"
+    C_NET["$cname"]="$cnet"; C_START["$cname"]="$cstart"; C_EPOCH["$cname"]="${cep:-0}"; C_RPOL["$cname"]="$rpol"
   done < <(printf "%s\n" "${ALL_CIDS[@]}" | python3 -c "
-import json, sys, os
+import json, sys, os, calendar, time
 root = sys.argv[1]
 for line in sys.stdin:
     cid = line.strip()
@@ -227,7 +228,12 @@ for line in sys.stdin:
         with open(hc) as f: dh = json.load(f)
         st = d2.get('State') or {}
         rp = dh.get('RestartPolicy') or {}
-        print(f\"{d2.get('Name','')}|{dh.get('NetworkMode','')}|{st.get('StartedAt','')}|{rp.get('Name','')}\")
+        sa = st.get('StartedAt') or ''
+        ep = 0
+        if sa.endswith('Z') and not sa.startswith('0001-'):
+            try: ep = int(calendar.timegm(time.strptime(sa[:19], '%Y-%m-%dT%H:%M:%S')))
+            except Exception: ep = 0
+        print(f\"{d2.get('Name','')}|{dh.get('NetworkMode','')}|{sa}|{ep}|{rp.get('Name','')}\")
     except Exception:
         pass
 " "$DOCKER_ROOT")
@@ -239,7 +245,7 @@ fi
 if (( ${#NEED_META_CIDS[@]} > 0 )); then
   while IFS='|' read -r cname cpid cnet cstart rpol; do
     cname="${cname#/}"
-    C_PID["$cname"]="$cpid"; C_NET["$cname"]="$cnet"; C_START["$cname"]="$cstart"; C_RPOL["$cname"]="$rpol"
+    C_PID["$cname"]="$cpid"; C_NET["$cname"]="$cnet"; C_START["$cname"]="$cstart"; C_EPOCH["$cname"]=0; C_RPOL["$cname"]="$rpol"
   done < <(printf '%s\n' "${NEED_META_CIDS[@]}" | xargs -r -n 20 timeout 20 docker inspect --type container --format '{{.Name}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.State.StartedAt}}|{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || true)
 elif (( ${#NEED_PID_CIDS[@]} > 0 )); then
   while IFS='|' read -r cname cpid; do
@@ -260,12 +266,15 @@ for a in "${ALL_NON_TUN[@]}"; do
   if [[ -n "$matched_tun" ]]; then
     APP_NAMES+=("$a"); APP_PARENT_TUN["$a"]="$matched_tun"
     TUN_APPS["$matched_tun"]+="${TUN_APPS[$matched_tun]:+ }$a"
+    TUN_APP_CNT["$matched_tun"]=$(( ${TUN_APP_CNT[$matched_tun]:-0} + 1 ))
   elif (( ${#KNOWN_DIR[@]} > 0 )) && [[ -n "${KNOWN_DIR[$a]:-}" ]]; then
     APP_NAMES+=("$a")
   else
     SKIP_UNRELATED=$((SKIP_UNRELATED + 1))
   fi
 done
+
+echo "  [2/4] Da nap ${#ALL_CIDS[@]} containers (${#TUN_NAMES[@]} TUN | ${#APP_NAMES[@]} App). Dang quet kernel socket..."
 
 is_sensitive_app() {
   case "${1,,}${2,,}" in
@@ -290,13 +299,46 @@ tun_has_interface() {
   local t="$1" tpid="${C_PID[$1]:-0}"
   [[ "${C_ST[$t]:-}" == "running" && "$tpid" -gt 0 ]] || return 1
   is_pid_wedged "$tpid" && return 1
-  awk '/tun[0-9]*:|tap[0-9]*:/{f=1} END{exit (f?0:1)}' "/proc/${tpid}/net/dev" 2>/dev/null
+  awk '/tun[0-9]*:|tap[0-9]*:|wg[0-9]*:/{f=1} END{exit (f?0:1)}' "/proc/${tpid}/net/dev" 2>/dev/null
 }
 
-count_tcp_estab() {
-  local pid="$1"
-  awk 'FNR>1 && $4=="01" && $3 !~ /^(0100007F|00000000000000000000000001000000|0000000000000000FFFF00000100007F):/ {c++} END{print c+0}' \
-    "/proc/$pid/net/tcp" "/proc/$pid/net/tcp6" 2>/dev/null || echo 0
+count_netns_estab() {
+  local pid="${1:-0}" files=()
+  (( pid > 0 )) || { echo 0; return; }
+  [ -r "/proc/${pid}/net/tcp" ] && files+=("/proc/${pid}/net/tcp")
+  [ -r "/proc/${pid}/net/tcp6" ] && files+=("/proc/${pid}/net/tcp6")
+  (( ${#files[@]} == 0 )) && { echo 0; return; }
+  awk 'FNR>1 && $4=="01" && $3 !~ /^(0100007F|00000000000000000000000001000000|0000000000000000FFFF00000100007F):/ {c++} END{print c+0}' "${files[@]}" 2>/dev/null || echo 0
+}
+
+count_app_estab() {
+  local cname="$1" pid="$2" pt="${3:-}"
+  local ns_cnt
+  ns_cnt=$(count_netns_estab "$pid")
+  if (( ns_cnt == 0 )) || [[ -z "$pt" ]] || (( ${TUN_APP_CNT[$pt]:-1} <= 1 )); then
+    echo "$ns_cnt"
+    return
+  fi
+  if ! command -v ss >/dev/null 2>&1 || ! command -v nsenter >/dev/null 2>&1; then
+    echo "$ns_cnt"; return
+  fi
+  local c_pids pid_group ss_out cnt
+  c_pids=$(timeout 5 docker top "$cname" -eo pid 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)
+  [ -z "$c_pids" ] && { echo "$ns_cnt"; return; }
+  pid_group=$(printf '%s\n' "$c_pids" | paste -sd'|' -)
+  ss_out=$(timeout 5 nsenter -t "$pid" -n ss -tunap 2>/dev/null | awk '$2 == "ESTAB"' || true)
+  [ -z "$ss_out" ] && { echo 0; return; }
+  cnt=$(printf '%s\n' "$ss_out" | grep -cE "pid=(${pid_group})([^0-9]|$)" || true)
+  cnt=${cnt//[^0-9]/}
+  echo "${cnt:-0}"
+}
+
+get_epoch() {
+  local n="$1" ep="${C_EPOCH[$1]:-0}"
+  if (( ep == 0 )) && [[ -n "${C_START[$n]:-}" ]]; then
+    ep=$(date -d "${C_START[$n]}" +%s 2>/dev/null || echo 0)
+  fi
+  echo "$ep"
 }
 
 HEALTHY_BEFORE=0; SKIP_GUARD=0; SKIP_NEW=0; SKIP_COOLDOWN=0; DESYNC_COUNT=0
@@ -310,7 +352,7 @@ for a in "${APP_NAMES[@]}"; do
   if is_sensitive_app "$a" "$img" || [[ "$rpol" == "no" ]]; then
     if [[ "$st" == "running" && -n "$parent_tun" ]]; then
       TUN_HAS_SENSITIVE_RUNNING["$parent_tun"]=1
-      if [[ "${C_PID[$parent_tun]:-0}" -gt 0 ]] && (( $(count_tcp_estab "${C_PID[$parent_tun]}") > 0 )); then
+      if (( ${C_PID[$parent_tun]:-0} > 0 )) && (( $(count_netns_estab "${C_PID[$parent_tun]}") > 0 )); then
         TUN_HAS_HEALTHY["$parent_tun"]=1
       elif is_sensitive_app "$a" "$img" && ! [[ "${a,,}" =~ ^(myst|urnetwork) ]]; then
         if ! tun_has_interface "$parent_tun"; then
@@ -321,16 +363,13 @@ for a in "${APP_NAMES[@]}"; do
     SKIP_GUARD=$((SKIP_GUARD + 1)); continue
   fi
 
-  if [[ "$st" == "running" && -n "${C_START[$a]:-}" ]]; then
-    st_ts=$(date -d "${C_START[$a]}" +%s 2>/dev/null || echo 0)
-    if (( st_ts > 0 && (NOW_TS - st_ts) < 120 )); then
-      SKIP_NEW=$((SKIP_NEW + 1)); continue
-    fi
+  a_ts=$(get_epoch "$a")
+  if [[ "$st" == "running" ]] && (( a_ts > 0 && (NOW_TS - a_ts) < 120 )); then
+    SKIP_NEW=$((SKIP_NEW + 1)); continue
   fi
 
-  if [[ "$st" == "running" && -n "$parent_tun" && "${C_ST[$parent_tun]:-}" == "running" && -n "${C_START[$parent_tun]:-}" && -n "${C_START[$a]:-}" ]]; then
-    t_ts=$(date -d "${C_START[$parent_tun]}" +%s 2>/dev/null || echo 0)
-    a_ts=$(date -d "${C_START[$a]}" +%s 2>/dev/null || echo 0)
+  if [[ "$st" == "running" && -n "$parent_tun" && "${C_ST[$parent_tun]:-}" == "running" ]]; then
+    t_ts=$(get_epoch "$parent_tun")
     if (( t_ts > 0 && a_ts > 0 && t_ts > a_ts + 5 )); then
       DESYNC_COUNT=$((DESYNC_COUNT + 1))
       CANDIDATE_APPS+=("$a"); NEED_TUN_INSPECT["$parent_tun"]=1
@@ -342,7 +381,7 @@ for a in "${APP_NAMES[@]}"; do
   if [[ -n "$parent_tun" ]]; then tun_has_interface "$parent_tun" || tun_ok=0; fi
 
   if [[ "$st" == "running" && "$pid" -gt 0 && "$tun_ok" -eq 1 ]] && ! is_pid_wedged "$pid"; then
-    if [[ "${a,,}" =~ ^(myst|urnetwork) ]] || (( $(count_tcp_estab "$pid") > 0 )); then
+    if [[ "${a,,}" =~ ^(myst|urnetwork) ]] || (( $(count_app_estab "$a" "$pid" "$parent_tun") > 0 )); then
       HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
       [[ -n "$parent_tun" ]] && TUN_HAS_HEALTHY["$parent_tun"]=1
       continue
@@ -355,10 +394,11 @@ for a in "${APP_NAMES[@]}"; do
 done
 
 if (( ${#FIRST_PASS_ZERO[@]} > 0 )); then
+  echo "  -> Phat hien ${#FIRST_PASS_ZERO[@]} node tam thoi 0 ESTAB, doi 3s xac nhan lai..."
   sleep 3
   for a in "${FIRST_PASS_ZERO[@]}"; do
     pid="${C_PID[$a]:-0}"; pt="${APP_PARENT_TUN[$a]:-}"
-    if (( pid > 0 )) && ! is_pid_wedged "$pid" && (( $(count_tcp_estab "$pid") > 0 )); then
+    if (( pid > 0 )) && ! is_pid_wedged "$pid" && (( $(count_app_estab "$a" "$pid" "$pt") > 0 )); then
       HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
       [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
       continue
@@ -371,6 +411,7 @@ fi
 declare -A PROXY_STATUS PROXY_REASON
 if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
   ERR_TUNS=("${!NEED_TUN_INSPECT[@]}")
+  echo "  [3/4] Dang doc cau hinh & check song song ${#ERR_TUNS[@]} TUN nghi van (8 luong, ~3-5s)..."
   cur_tun=""; saw_pf=0; p_raw=""; s5_a=""; s5_p=""; s5_u=""; s5_pw=""
 
   flush_proxy_rec() {
@@ -379,9 +420,9 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
     if [[ -z "$pr" && -n "$sa" && -n "$sp" ]]; then
       if [[ -n "$su" && -n "$spw" ]]; then pr="socks5://${su}:${spw}@${sa}:${sp}"; else pr="socks5://${sa}:${sp}"; fi
     fi
-    if [[ "${C_IMG[$tn]:-}" == xjasonlyu/tun2socks* && "${C_ST[$tn]:-}" == "running" ]]; then
+    if [[ "${C_IMG[$tn]:-}" == xjasonlyu/tun2socks* && "${C_ST[$tn]:-}" == "running" ]] && ! is_pid_wedged "${C_PID[$tn]:-0}"; then
       local ep
-      ep=$(timeout 5 docker exec "$tn" sh -c "grep -m1 -- '--proxy ' entrypoint.sh 2>/dev/null | sed 's/.*--proxy[[:space:]]*//;s/[[:space:]\\\\]*$//'" 2>/dev/null || true)
+      ep=$(timeout 3 docker exec "$tn" sh -c "grep -m1 -- '--proxy ' entrypoint.sh 2>/dev/null | sed 's/.*--proxy[[:space:]]*//;s/[[:space:]\\\\]*$//'" 2>/dev/null || true)
       [[ -n "$ep" ]] && pr="$ep"
     fi
     TUN_PROXY_RAW["$tn"]="$pr"
@@ -407,60 +448,81 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
         SOCKS5_PASSWORD=*) s5_pw="${v#SOCKS5_PASSWORD=}" ;;
       esac
     fi
-  done < <(printf '%s\n' "${ERR_TUNS[@]}" | xargs -r -n 20 timeout 20 docker inspect --type container --format '===TUN===:{{.Name}}
+  done < <(printf '%s\n' "${ERR_TUNS[@]}" | xargs -r -n 20 timeout 15 docker inspect --type container --format '===TUN===:{{.Name}}
 {{range .Args}}ARG:{{.}}
 {{end}}{{range .Config.Env}}ENV:{{.}}
 {{end}}' 2>/dev/null || true)
   flush_proxy_rec "$cur_tun" "$p_raw" "$s5_a" "$s5_p" "$s5_u" "$s5_pw"
 
-  echo "  Dang kiem tra xac thuc Proxy cho ${#ERR_TUNS[@]} TUN nghi van..."
+  PCHK_DIR=$(mktemp -d)
+  UNIQ_PRXS=(); declare -A SEEN_PRX=()
   for tn in "${ERR_TUNS[@]}"; do
     pr="${TUN_PROXY_RAW[$tn]:-}"
-    [[ -z "$pr" || -n "${PROXY_STATUS[$pr]+_}" ]] && continue
+    [[ -z "$pr" || -n "${SEEN_PRX[$pr]+_}" ]] && continue
+    SEEN_PRX["$pr"]=1; UNIQ_PRXS+=("$pr")
+  done
+
+  check_one_proxy() {
+    local idx="$1" pr="$2" out_f="$3"
+    local hp p h pr_test http_code rc st="0" rsn=""
     hp="${pr#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"
     p="${hp##*:}"; h="${hp%:*}"; h="${h#[}"; h="${h%]}"
+
+    if [[ -z "$h" || ! "$p" =~ ^[0-9]+$ ]] || ! timeout 1.5 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
+      printf '%s\t%s\t%s\n' "$pr" "0" "Port Proxy DONG/Timeout ($h:$p)" > "$out_f"
+      return
+    fi
 
     if [[ "$pr" == *"@"* ]] && command -v curl >/dev/null 2>&1; then
       pr_test="$pr"
       [[ "$pr_test" == socks5://* ]] && pr_test="socks5h://${pr_test#socks5://}"
-      http_code=$(curl -4 -s -o /dev/null -w "%{http_code}" --connect-timeout 4 -m 6 --proxy "$pr_test" "http://cp.cloudflare.com/generate_204" 2>/dev/null)
-      rc=$?
-      if (( rc != 0 )) || ! [[ "$http_code" =~ ^(200|204|301|302)$ ]]; then
-        if (( rc != 97 )) && [[ "$http_code" != "407" ]]; then
-          http_code=$(curl -4 -s -o /dev/null -w "%{http_code}" --connect-timeout 4 -m 6 --proxy "$pr_test" "http://connectivitycheck.gstatic.com/generate_204" 2>/dev/null)
-          rc=$?
-        fi
+      http_code=$(curl -4 -s -o /dev/null -w "%{http_code}" --connect-timeout 2 -m 3 --proxy "$pr_test" "http://cp.cloudflare.com/generate_204" 2>/dev/null) && rc=0 || rc=$?
+      if (( rc == 0 )) && ! [[ "$http_code" =~ ^(200|204|301|302|407)$ ]]; then
+        http_code=$(curl -4 -s -o /dev/null -w "%{http_code}" --connect-timeout 2 -m 3 --proxy "$pr_test" "http://connectivitycheck.gstatic.com/generate_204" 2>/dev/null) && rc=0 || rc=$?
       fi
       if (( rc == 0 )) && [[ "$http_code" =~ ^(200|204|301|302)$ ]]; then
-        PROXY_STATUS["$pr"]="1"; PROXY_REASON["$pr"]="OK"
+        st="1"; rsn="OK"
       else
-        PROXY_STATUS["$pr"]="0"
+        st="0"
         case "$rc" in
-          97) PROXY_REASON["$pr"]="Tu choi Auth/Het Data (SOCKS5 rc=97)" ;;
-          56) PROXY_REASON["$pr"]="Loi Proxy HTTP/407 (rc=56)" ;;
-          28)
-            if [[ -n "$h" && "$p" =~ ^[0-9]+$ ]] && timeout 2 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
-              PROXY_REASON["$pr"]="Port MO nhung Proxy treo/timeout ($h:$p)"
-            else
-              PROXY_REASON["$pr"]="Port DONG / Timeout ($h:$p)"
-            fi ;;
-          7)  PROXY_REASON["$pr"]="Port DONG / Refused ($h:$p)" ;;
-          *)
-            if [[ "$http_code" == "407" ]]; then
-              PROXY_REASON["$pr"]="Sai Auth/Het Han (HTTP 407)"
-            else
-              PROXY_REASON["$pr"]="Proxy loi (curl rc=${rc}, http=${http_code})"
-            fi ;;
+          97) rsn="Tu choi Auth/Het Data (SOCKS5 rc=97)" ;;
+          56) rsn="Loi Proxy HTTP/407 (rc=56)" ;;
+          28) rsn="Port MO nhung Proxy treo/timeout ($h:$p)" ;;
+          7)  rsn="Port DONG / Refused ($h:$p)" ;;
+          *)  [[ "$http_code" == "407" ]] && rsn="Sai Auth/Het Han (HTTP 407)" || rsn="Proxy loi (rc=${rc}, http=${http_code})" ;;
         esac
       fi
     else
-      if [[ -n "$h" && "$p" =~ ^[0-9]+$ ]] && timeout 2 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
-        PROXY_STATUS["$pr"]="1"; PROXY_REASON["$pr"]="PORT_OPEN"
-      else
-        PROXY_STATUS["$pr"]="0"; PROXY_REASON["$pr"]="Port Proxy Dong/Timeout ($h:$p)"
-      fi
+      st="1"; rsn="PORT_OPEN"
+    fi
+    printf '%s\t%s\t%s\n' "$pr" "$st" "$rsn" > "$out_f"
+  }
+
+  pids=(); done_cnt=0; total_prx=${#UNIQ_PRXS[@]}
+  for idx in "${!UNIQ_PRXS[@]}"; do
+    check_one_proxy "$idx" "${UNIQ_PRXS[$idx]}" "$PCHK_DIR/$idx" &
+    pids+=($!)
+    if (( ${#pids[@]} >= 8 )); then
+      wait "${pids[@]}" 2>/dev/null || true
+      done_cnt=$((done_cnt + ${#pids[@]}))
+      echo "     -> Da check ${done_cnt}/${total_prx} proxy..."
+      pids=()
     fi
   done
+  if (( ${#pids[@]} > 0 )); then
+    wait "${pids[@]}" 2>/dev/null || true
+    done_cnt=$((done_cnt + ${#pids[@]}))
+    echo "     -> Da check xong ${done_cnt}/${total_prx} proxy."
+  fi
+
+  for f in "$PCHK_DIR"/*; do
+    [ -f "$f" ] || continue
+    IFS=$'\t' read -r k_pr k_st k_rsn < "$f"
+    PROXY_STATUS["$k_pr"]="$k_st"; PROXY_REASON["$k_pr"]="$k_rsn"
+  done
+  rm -rf "$PCHK_DIR"
+else
+  echo "  [3/4] Khong co TUN nao nghi van — bo qua buoc check proxy."
 fi
 
 declare -A DEAD_FOLDER_CNT DEAD_FOLDER_REASON TUNS_RESTART_SET APPS_AFTER_TUN_SET APPS_ONLY_SET
@@ -510,6 +572,7 @@ for a in "${CANDIDATE_APPS[@]}"; do
   fi
 done
 
+echo -e "\n${C_C}--- [4/4] TONG HOP PHAN TICH ---${C_0}"
 echo -e " ${C_G}✔ Node dang chay tot (Giu nguyen 100%)          :${C_0} ${HEALTHY_BEFORE}"
 echo -e " ${C_Y}⏸ Bo qua (Trust/Restart=no/<120s/Cooldown)       :${C_0} $((SKIP_GUARD + SKIP_NEW + SKIP_COOLDOWN)) (CD=${SKIP_COOLDOWN}, Ngoai luong=${SKIP_UNRELATED})"
 echo -e " ${C_R}✖ Node Proxy LOI/HET DATA (BO QUA KHONG RESTART):${C_0} ${DEAD_PROXY_COUNT}"
@@ -521,7 +584,7 @@ if (( ${#TRUST_ALERTS[@]} > 0 )); then
 fi
 
 if (( DEAD_PROXY_COUNT > 0 )); then
-  echo -e "\n${C_R}--- Cac Folder bi loi Proxy ngay tu buoc kiem tra (KHONG DONG CHAM) ---${C_0}"
+  echo -e "\n${C_R}--- Cac Folder bi loi Proxy (KHONG DONG CHAM) ---${C_0}"
   for fd in "${!DEAD_FOLDER_CNT[@]}"; do
     echo -e "  ${C_R}[!]${C_0} ${fd} (${DEAD_FOLDER_CNT[$fd]} node) -> ${C_Y}${DEAD_FOLDER_REASON[$fd]}${C_0}"
   done
@@ -541,7 +604,7 @@ smart_restart_one() {
   local name="$1" cid pfile pid
   cid="${C_ID[$name]:-}"
   [ -z "$cid" ] && cid=$(timeout 10 docker ps -a --no-trunc --filter "name=^/${name}$" --format '{{.ID}}' 2>/dev/null || true)
-  if [ -n "$cid" ]; then
+  if [[ ${#cid} -eq 64 ]]; then
     pfile="/run/containerd/io.containerd.runtime.v2.task/moby/${cid}/init.pid"
     if [ -r "$pfile" ]; then
       pid=$(<"$pfile")
@@ -556,15 +619,18 @@ smart_restart_one() {
   fi
   if ! timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1; then
     echo "    -> [TIMEOUT -> UNWEDGE SHIM] $name"
-    [ -n "$cid" ] && pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
+    [[ ${#cid} -eq 64 ]] && pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
     sleep 2
     timeout 15 docker start "$name" >/dev/null 2>&1 || true
   fi
 }
 
 if (( ${#TUNS_TO_RESTART[@]} > 0 )); then
-  echo -e "\n${C_Y}[1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN treo DNS/mat tun0 (nhip cham 0.5s)...${C_0}"
+  echo -e "\n${C_Y}[Buoc 1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN treo DNS/mat tun0...${C_0}"
+  idx=0
   for t in "${TUNS_TO_RESTART[@]}"; do
+    idx=$((idx + 1))
+    echo "  -> [$idx/${#TUNS_TO_RESTART[@]}] Restart TUN: $t"
     smart_restart_one "$t"
     echo "$NOW_TS" > "${STATE_DIR}/${t}.cd" 2>/dev/null || true
     sleep 0.5
@@ -573,23 +639,34 @@ if (( ${#TUNS_TO_RESTART[@]} > 0 )); then
 fi
 
 if (( ${#APPS_AFTER_TUN[@]} > 0 )); then
-  echo -e "${C_Y}[2/3] Dang dong bo lai ${#APPS_AFTER_TUN[@]} App theo TUN moi...${C_0}"
+  echo -e "${C_Y}[Buoc 2/3] Dang dong bo lai ${#APPS_AFTER_TUN[@]} App theo TUN moi...${C_0}"
+  idx=0
   for a in "${APPS_AFTER_TUN[@]}"; do
+    idx=$((idx + 1))
+    echo "  -> [$idx/${#APPS_AFTER_TUN[@]}] Restart App: $a"
     smart_restart_one "$a"
     sleep 0.3
   done
 fi
 
 if (( ${#APPS_ONLY[@]} > 0 )); then
-  echo -e "${C_Y}[3/3] Dang hoi phuc ${#APPS_ONLY[@]} App (GIU NGUYEN TUN co app anh em song)...${C_0}"
+  echo -e "${C_Y}[Buoc 3/3] Dang hoi phuc ${#APPS_ONLY[@]} App (GIU NGUYEN TUN co app anh em song)...${C_0}"
+  idx=0
   for a in "${APPS_ONLY[@]}"; do
+    idx=$((idx + 1))
+    echo "  -> [$idx/${#APPS_ONLY[@]}] Restart App: $a"
     smart_restart_one "$a"
     sleep 0.3
   done
 fi
 
 echo -e "\n${C_C}================ [PHAN 3: CHO 18 GIAY & NGHIEM THU CHUAN XAC] ================${C_0}"
-sleep 18
+echo -n "  Dang cho cac node bat tay Proxy:"
+for sec in 3 6 9 12 15 18; do
+  sleep 3
+  echo -n " ${sec}s..."
+done
+echo " Xong!"
 
 declare -A V_ST V_PID
 while IFS='|' read -r vid vname vst; do
@@ -627,7 +704,7 @@ for r in "${RECOVERED_TARGETS[@]}"; do
       tun_live=0
     fi
   fi
-  if [[ "$rst" == "running" && "$rpid" -gt 0 && "$tun_live" -eq 1 ]] && ! is_pid_wedged "$rpid" && { [[ "${r,,}" =~ ^(myst|urnetwork) ]] || (( $(count_tcp_estab "$rpid") > 0 )); }; then
+  if [[ "$rst" == "running" && "$rpid" -gt 0 && "$tun_live" -eq 1 ]] && ! is_pid_wedged "$rpid" && { [[ "${r,,}" =~ ^(myst|urnetwork) ]] || (( $(count_app_estab "$r" "$rpid" "$pt") > 0 )); }; then
     rec_ok=$((rec_ok + 1))
   else
     rec_fail=$((rec_fail + 1))
@@ -661,9 +738,9 @@ if (( rec_fail > 0 )); then
 else
   echo -e "\n${C_G}=== HOAN HAO! 100% NODE PROXY LIVE DA KET NOI & CHAY ON DINH! ===${C_0}\n"
 fi
-EOF_SMARTHEAL_V3
+EOF_SMARTHEAL_V4
 chmod +x /usr/local/bin/ii-smart-heal.sh
 ln -sf /usr/local/bin/ii-smart-heal.sh /usr/bin/ii-smart-heal
 /usr/local/bin/ii-smart-heal.sh
-II_MASTER_OPTIMIZE_HEAL_V3
+II_MASTER_OPTIMIZE_HEAL_V4
 ```
