@@ -165,7 +165,6 @@ if command -v docker >/dev/null 2>&1; then
   fi
 fi
 
-# Kiem tra dong bo dockerd <-> containerd
 d_age=$(ps -C dockerd -o etimes= 2>/dev/null | awk 'NR==1{print $1+0}')
 c_age=$(ps -C containerd -o etimes= 2>/dev/null | awk 'NR==1{print $1+0}')
 if (( d_age > 0 && c_age > 0 )); then
@@ -177,11 +176,11 @@ if (( d_age > 0 && c_age > 0 )); then
   fi
 fi
 
-# 1.6 Cai dat engine SMARTHEAL V5 + bat auto-heal 24/7 trong cron
-cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V5'
+# 1.6 Cai dat engine SMARTHEAL V5.2 + Cron 24/7
+cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V5_2'
 #!/usr/bin/env bash
-# II_SMARTHEAL_V5 - Real-Time Progress + Fast Parallel Proxy Check + Trust-Safe + Cron Mode
-set -uo pipefail
+# II_SMARTHEAL_V5.2 - Real-Time Progress + Fast Parallel Proxy Check + Trust-Safe + Bash5.1 Safe
+set -o pipefail
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
 
@@ -219,7 +218,7 @@ fi
 say "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY SONG SONG & CUU TUN] ================${C_0}"
 say "  [1/4] Dang doc danh sach folder & metadata container..."
 
-declare -A KNOWN_DIR
+declare -A KNOWN_DIR=()
 while IFS= read -r cfile; do
   d=$(dirname "$cfile")
   while IFS= read -r cn || [[ -n "$cn" ]]; do
@@ -230,7 +229,7 @@ done < <(find /root /home /opt /srv /mnt /data -maxdepth 6 \
   \( -name chromedata -o -name firefoxdata -o -name custom-chrome-data -o -name custom-firefox-data -o -name bitping-data -o -name mysterium-data -o -name .git \) -prune -o \
   -name "containernames.txt" -type f -print 2>/dev/null || true)
 
-declare -A C_ID C_PID C_ST C_NET C_IMG C_START C_EPOCH C_RPOL TUN_APPS TUN_APP_CNT TUN_BY_ID APP_PARENT_TUN TUN_PROXY_RAW
+declare -A C_ID=() C_PID=() C_ST=() C_NET=() C_IMG=() C_START=() C_EPOCH=() C_RPOL=() TUN_APPS=() TUN_APP_CNT=() TUN_BY_ID=() APP_PARENT_TUN=() TUN_PROXY_RAW=()
 ALL_CIDS=(); TUN_NAMES=(); ALL_NON_TUN=(); NEED_META_CIDS=(); NEED_PID_CIDS=()
 NOW_TS=$(date +%s)
 
@@ -394,7 +393,7 @@ get_epoch() {
 
 HEALTHY_BEFORE=0; SKIP_GUARD=0; SKIP_NEW=0; SKIP_COOLDOWN=0; DESYNC_COUNT=0
 FIRST_PASS_ZERO=(); CANDIDATE_APPS=(); TRUST_ALERTS=()
-declare -A HEALTHY_BEFORE_SET TUN_HAS_HEALTHY TUN_HAS_SENSITIVE_RUNNING NEED_TUN_INSPECT
+declare -A HEALTHY_BEFORE_SET=() TUN_HAS_HEALTHY=() TUN_HAS_SENSITIVE_RUNNING=() NEED_TUN_INSPECT=()
 
 for a in "${APP_NAMES[@]}"; do
   st="${C_ST[$a]:-}"; pid="${C_PID[$a]:-0}"; img="${C_IMG[$a]:-}"; rpol="${C_RPOL[$a]:-}"
@@ -463,7 +462,7 @@ if (( ${#FIRST_PASS_ZERO[@]} > 0 )); then
   done
 fi
 
-declare -A PROXY_STATUS PROXY_REASON
+declare -A PROXY_STATUS=() PROXY_REASON=()
 if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
   ERR_TUNS=("${!NEED_TUN_INSPECT[@]}")
   say "  [3/4] Dang doc cau hinh & check song song ${#ERR_TUNS[@]} TUN nghi van (8 luong, ~3-5s)..."
@@ -580,7 +579,7 @@ else
   say "  [3/4] Khong co TUN nao nghi van — bo qua buoc check proxy."
 fi
 
-declare -A DEAD_FOLDER_CNT DEAD_FOLDER_REASON TUNS_RESTART_SET APPS_AFTER_TUN_SET APPS_ONLY_SET
+declare -A DEAD_FOLDER_CNT=() DEAD_FOLDER_REASON=() TUNS_RESTART_SET=() APPS_AFTER_TUN_SET=() APPS_ONLY_SET=()
 DEAD_PROXY_COUNT=0; TUNS_TO_RESTART=(); APPS_AFTER_TUN=(); APPS_ONLY=(); RECOVERED_TARGETS=()
 
 for a in "${CANDIDATE_APPS[@]}"; do
@@ -728,7 +727,7 @@ else
   sleep 18
 fi
 
-declare -A V_ST V_PID
+declare -A V_ST=() V_PID=()
 while IFS='|' read -r vid vname vst; do
   [[ -z "$vid" ]] && continue
   vname="${vname#/}"; V_ST["$vname"]="$vst"
@@ -754,7 +753,7 @@ for h in "${!HEALTHY_BEFORE_SET[@]}"; do
 done
 
 rec_ok=0; rec_fail=0; SAMPLE_FAILS=()
-declare -A FAIL_BY_DIR
+declare -A FAIL_BY_DIR=()
 for r in "${RECOVERED_TARGETS[@]}"; do
   rst="${V_ST[$r]:-}"; rpid="${V_PID[$r]:-0}"; pt="${APP_PARENT_TUN[$r]:-}"
   tun_live=1
@@ -792,7 +791,7 @@ if (( rec_fail > 0 )); then
     IFS='|' read -r sr spt stpid sfd <<< "$sf"
     pr="${TUN_PROXY_RAW[$spt]:-}"
     if [[ "$pr" == *"@"* && "${stpid:-0}" -gt 0 ]]; then
-      t_code=$(nsenter -t "$stpid" -n curl -4 -s -o /dev/null -w "%{http_code}" -m 4 "http://cp.cloudflare.com/generate_204" 2>/dev/null || echo "000")
+      t_code=$(timeout 6 nsenter -t "$stpid" -n curl -4 -s -o /dev/null -w "%{http_code}" -m 4 "http://cp.cloudflare.com/generate_204" 2>/dev/null || echo "000")
       if [[ "$t_code" =~ ^(200|204)$ ]]; then
         echo -e "  ${C_Y}-> Mau $sr: tun0 ra mang OK (HTTP=$t_code) -> Do Token/Server App tu choi IP!${C_0}"
       else
@@ -803,13 +802,21 @@ if (( rec_fail > 0 )); then
 else
   echo -e "\n${C_G}=== HOAN HAO! 100% NODE PROXY LIVE DA KET NOI & CHAY ON DINH! ===${C_0}\n"
 fi
-EOF_SMARTHEAL_V5
+EOF_SMARTHEAL_V5_2
 
 chmod +x /usr/local/bin/ii-smart-heal.sh
 ln -sf /usr/local/bin/ii-smart-heal.sh /usr/bin/ii-smart-heal
 
 CRON_F="/etc/cron.d/internetincome"
-if [ -f "$CRON_F" ]; then
+if [ ! -f "$CRON_F" ] && [ -d /etc/cron.d ]; then
+  cat > "$CRON_F" <<'EOF_CRON_INIT'
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+20 */2 * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1
+EOF_CRON_INIT
+  chmod 644 "$CRON_F"
+  echo -e "  ${C_G}[FIXED]${C_0} Da tao moi cron auto-heal 24/7 (2h/lan)"
+elif [ -f "$CRON_F" ]; then
   if grep -q "ii-smart-heal.sh" "$CRON_F"; then
     if ! grep -q "ii-smart-heal.sh --cron" "$CRON_F"; then
       sed -i 's|.*ii-smart-heal.sh.*|20 */2 * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>\&1|' "$CRON_F"
