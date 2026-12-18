@@ -1,7 +1,7 @@
 # Restart lại folder được chỉ định
 
 ```
-curl -4 -sSL "https://raw.githubusercontent.com/tech-tnitechsolve/bandwidth-sharing/main/List_Proxy/fix_bandwidth.sh?v=$(date +%s)" -o fix_bandwidth.sh && chmod +x fix_bandwidth.sh && ./fix_bandwidth.sh
+curl -4 -fsSL --connect-timeout 5 -m 15 "https://raw.githubusercontent.com/tech-tnitechsolve/bandwidth-sharing/main/List_Proxy/fix_bandwidth.sh?v=$(date +%s)" -o fix_bandwidth.sh && sed -i 's/\r$//' fix_bandwidth.sh && chmod +x fix_bandwidth.sh && ./fix_bandwidth.sh
 ```
 
 # Restart lại các Container Lỗi (ko ảnh hưởng tới các container đang chạy)
