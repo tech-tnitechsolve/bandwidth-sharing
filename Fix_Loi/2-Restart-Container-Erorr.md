@@ -7,16 +7,16 @@ curl -4 -fsSL --connect-timeout 5 -m 15 "https://raw.githubusercontent.com/tech-
 # Restart lại các Container Lỗi (ko ảnh hưởng tới các container đang chạy)
 
 ```
-sudo bash <<'II_MASTER_OPTIMIZE_HEAL_V4'
+sudo bash <<'II_MASTER_OPTIMIZE_HEAL'
 set +u
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
 
 C_G='\033[1;32m'; C_R='\033[1;31m'; C_Y='\033[1;33m'; C_C='\033[1;36m'; C_D='\033[0;37m'; C_0='\033[0m'
 
-echo -e "${C_C}================ [PHAN 1: CHUAN HOA TRUST, MANG & CHONG NGHEN VPS (AUTO-SKIP)] ================${C_0}"
+echo -e "${C_C}================ [PHAN 1: CHUAN HOA HE THONG, MANG, DOCKER & CRON 24/7] ================${C_0}"
 
-# 1.1 Uu tien IPv4 (/etc/gai.conf) bao ve Trust & IP-Auth
+# 1.1 Uu tien IPv4 (/etc/gai.conf) & kiem tra DNS Direct
 if [ ! -f /etc/gai.conf ] || ! grep -qE '^precedence[[:space:]]+::ffff:0:0/96[[:space:]]+100' /etc/gai.conf 2>/dev/null; then
   cat > /etc/gai.conf <<'EOF_GAI'
 precedence ::ffff:0:0/96  100
@@ -30,25 +30,42 @@ else
   echo -e "  ${C_D}[SKIP]${C_0}  /etc/gai.conf da uu tien IPv4"
 fi
 
-# 1.2 Kiem tra DNS Direct
 if grep -qE '^nameserver[[:space:]]+127\.0\.0\.53' /etc/resolv.conf 2>/dev/null; then
   echo -e "  ${C_Y}[WARN]${C_0}  /etc/resolv.conf dang dung 127.0.0.53 (systemd-resolved de drop UDP DNS)"
 fi
 
-# 1.3 Sysctl toan dien (BBR + Keepalive + Anti-SlowStart + Bufferbloat + Conntrack + ARP)
+# 1.2 /dev/net/tun & ZRAM
+if [ ! -c /dev/net/tun ]; then
+  mkdir -p /dev/net 2>/dev/null || true
+  mknod /dev/net/tun c 10 200 2>/dev/null && chmod 600 /dev/net/tun 2>/dev/null || true
+  [ -c /dev/net/tun ] && echo -e "  ${C_G}[FIXED]${C_0} Da khoi phuc /dev/net/tun"
+fi
+if ! swapon --show 2>/dev/null | grep -q zram && [ -x /usr/local/bin/ii-init-zram.sh ]; then
+  /usr/local/bin/ii-init-zram.sh >/dev/null 2>&1 || true
+  swapon --show 2>/dev/null | grep -q zram && echo -e "  ${C_G}[FIXED]${C_0} Da kich hoat lai ZRAM"
+fi
+
+# 1.3 Sysctl toan dien (IP Forward + BBR + Keepalive + Anti-SlowStart + Bufferbloat + Conntrack + ARP + VM)
+mkdir -p /etc/sysctl.d
 SYSCTL_F="/etc/sysctl.d/99-internetincome.conf"
+[ -f "$SYSCTL_F" ] || touch "$SYSCTL_F"
 CPU_CNT=$(nproc 2>/dev/null || echo 1)
 if (( CPU_CNT <= 2 )); then T_BUDGET=800; T_BUDGET_US=6000; elif (( CPU_CNT <= 4 )); then T_BUDGET=1200; T_BUDGET_US=8000; else T_BUDGET=1600; T_BUDGET_US=8000; fi
+ZRAM_ON=0; swapon --show 2>/dev/null | grep -q zram && ZRAM_ON=1
+TARGET_SW=$([ "$ZRAM_ON" -eq 1 ] && echo "60" || echo "10")
+
 set_kv() {
   local k="$1" v="$2"
   sysctl -w "${k}=${v}" >/dev/null 2>&1 || return 1
-  if [ -f "$SYSCTL_F" ]; then
-    if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$SYSCTL_F"; then sed -i -E "s|^[[:space:]]*${k}[[:space:]]*=.*|${k} = ${v}|" "$SYSCTL_F"
-    else echo "${k} = ${v}" >> "$SYSCTL_F"; fi
+  if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$SYSCTL_F" 2>/dev/null; then
+    sed -i -E "s|^[[:space:]]*${k}[[:space:]]*=.*|${k} = ${v}|" "$SYSCTL_F"
+  else
+    echo "${k} = ${v}" >> "$SYSCTL_F"
   fi
 }
 
 SYS_CHG=()
+[ -r /proc/sys/net/ipv4/ip_forward ] && [ "$(cat /proc/sys/net/ipv4/ip_forward)" != "1" ] && set_kv net.ipv4.ip_forward 1 && SYS_CHG+=("ip_forward=1")
 [ -r /proc/sys/net/core/default_qdisc ] && [ "$(cat /proc/sys/net/core/default_qdisc)" != "fq" ] && set_kv net.core.default_qdisc fq && SYS_CHG+=("qdisc=fq")
 [ -r /proc/sys/net/ipv4/tcp_congestion_control ] && [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" != "bbr" ] && modprobe tcp_bbr 2>/dev/null || true
 [ -r /proc/sys/net/ipv4/tcp_congestion_control ] && [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" != "bbr" ] && set_kv net.ipv4.tcp_congestion_control bbr && SYS_CHG+=("cc=bbr")
@@ -65,8 +82,15 @@ SYS_CHG=()
 [ -r /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established ] && (( $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established) > 7200 )) && set_kv net.netfilter.nf_conntrack_tcp_timeout_established 7200 && SYS_CHG+=("ct_estab=7200")
 [ -r /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait ] && (( $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait) > 30 )) && set_kv net.netfilter.nf_conntrack_tcp_timeout_time_wait 30 && SYS_CHG+=("ct_tw=30")
 [ -r /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_fin_wait ] && (( $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_fin_wait) > 30 )) && set_kv net.netfilter.nf_conntrack_tcp_timeout_fin_wait 30 && SYS_CHG+=("ct_fw=30")
+[ -r /proc/sys/net/netfilter/nf_conntrack_udp_timeout ] && (( $(cat /proc/sys/net/netfilter/nf_conntrack_udp_timeout) > 60 )) && set_kv net.netfilter.nf_conntrack_udp_timeout 60 && SYS_CHG+=("ct_udp=60")
+[ -r /proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream ] && (( $(cat /proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream) > 180 )) && set_kv net.netfilter.nf_conntrack_udp_timeout_stream 180 && SYS_CHG+=("ct_udps=180")
+[ -r /proc/sys/net/ipv4/neigh/default/gc_thresh1 ] && (( $(cat /proc/sys/net/ipv4/neigh/default/gc_thresh1) < 1024 )) && set_kv net.ipv4.neigh.default.gc_thresh1 1024 && SYS_CHG+=("arp_t1=1024")
+[ -r /proc/sys/net/ipv4/neigh/default/gc_thresh2 ] && (( $(cat /proc/sys/net/ipv4/neigh/default/gc_thresh2) < 4096 )) && set_kv net.ipv4.neigh.default.gc_thresh2 4096 && SYS_CHG+=("arp_t2=4096")
 [ -r /proc/sys/net/ipv4/neigh/default/gc_thresh3 ] && (( $(cat /proc/sys/net/ipv4/neigh/default/gc_thresh3) < 8192 )) && set_kv net.ipv4.neigh.default.gc_thresh3 8192 && SYS_CHG+=("arp_t3=8192")
-[ ${#SYS_CHG[@]} -gt 0 ] && echo -e "  ${C_G}[FIXED]${C_0} Sysctl: ${SYS_CHG[*]}" || echo -e "  ${C_D}[SKIP]${C_0}  Sysctl BBR/Keepalive/Conntrack da chuan"
+[ -r /proc/sys/vm/overcommit_memory ] && [ "$(cat /proc/sys/vm/overcommit_memory)" != "0" ] && set_kv vm.overcommit_memory 0 && SYS_CHG+=("overcommit=0")
+[ -r /proc/sys/vm/swappiness ] && [ "$(cat /proc/sys/vm/swappiness)" != "$TARGET_SW" ] && set_kv vm.swappiness "$TARGET_SW" && SYS_CHG+=("swappiness=$TARGET_SW")
+[ -r /proc/sys/vm/vfs_cache_pressure ] && [ "$(cat /proc/sys/vm/vfs_cache_pressure)" != "100" ] && set_kv vm.vfs_cache_pressure 100 && SYS_CHG+=("vfs_cache=100")
+[ ${#SYS_CHG[@]} -gt 0 ] && echo -e "  ${C_G}[FIXED]${C_0} Sysctl: ${SYS_CHG[*]}" || echo -e "  ${C_D}[SKIP]${C_0}  Sysctl BBR/Keepalive/Conntrack/VM da chuan"
 
 # 1.4 RPS, CPU Governor & THP
 MAIN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
@@ -96,7 +120,7 @@ if [ -w /sys/kernel/mm/transparent_hugepage/enabled ] && ! grep -q '\[never\]' /
   echo -e "  ${C_G}[FIXED]${C_0} THP -> never"
 fi
 
-# 1.5 Khoa APT timers & don shim mo coi
+# 1.5 Khoa APT timers & don tien trinh treo / shim mo coi
 APT_NEED=0
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   for u in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
@@ -115,11 +139,12 @@ else
   echo -e "  ${C_D}[SKIP]${C_0}  apt-daily.timer & unattended-upgrades da khoa"
 fi
 
-if [ ! -c /dev/net/tun ]; then
-  mkdir -p /dev/net 2>/dev/null || true; mknod /dev/net/tun c 10 200 2>/dev/null && chmod 600 /dev/net/tun 2>/dev/null || true
-fi
-if ! swapon --show 2>/dev/null | grep -q zram && [ -x /usr/local/bin/ii-init-zram.sh ]; then
-  /usr/local/bin/ii-init-zram.sh >/dev/null 2>&1 || true
+mapfile -t HUNG_PIDS < <(ps -eo pid=,etimes=,args= 2>/dev/null | awk '
+  /docker stats --no-stream|\/usr\/local\/bin\/ii-(autosync|flapguard|staggered-start|exited-heal|smart-heal)/ && $0 !~ /awk/ && $2+0 >= 300 {print $1}
+')
+if [ ${#HUNG_PIDS[@]} -gt 0 ]; then
+  kill -9 "${HUNG_PIDS[@]}" 2>/dev/null || true
+  echo -e "  ${C_G}[FIXED]${C_0} Da don ${#HUNG_PIDS[@]} tien trinh cron bi treo (>300s)"
 fi
 
 if command -v docker >/dev/null 2>&1; then
@@ -140,33 +165,59 @@ if command -v docker >/dev/null 2>&1; then
   fi
 fi
 
-# 1.6 Cai dat & Chay ngay SMARTHEAL V4 (Nha trang thai real-time + check song song 8 luong)
-cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V4'
+# Kiem tra dong bo dockerd <-> containerd
+d_age=$(ps -C dockerd -o etimes= 2>/dev/null | awk 'NR==1{print $1+0}')
+c_age=$(ps -C containerd -o etimes= 2>/dev/null | awk 'NR==1{print $1+0}')
+if (( d_age > 0 && c_age > 0 )); then
+  diff_dc=$(( d_age > c_age ? d_age - c_age : c_age - d_age ))
+  if (( diff_dc > 3600 )); then
+    echo -e "  ${C_Y}[INFO]${C_0}  dockerd & containerd tung restart lech nhau ${diff_dc}s (neu --delete gap treo, hay reboot 1 lan khi bao tri)"
+  else
+    echo -e "  ${C_D}[SKIP]${C_0}  dockerd <-> containerd dong bo OK"
+  fi
+fi
+
+# 1.6 Cai dat engine SMARTHEAL V5 + bat auto-heal 24/7 trong cron
+cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V5'
 #!/usr/bin/env bash
-# II_SMARTHEAL_V4 - Real-Time Progress + Fast Parallel Proxy Check + Trust-Safe Recovery
+# II_SMARTHEAL_V5 - Real-Time Progress + Fast Parallel Proxy Check + Trust-Safe + Cron Mode
 set -uo pipefail
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
 
-C_G='\033[1;32m'; C_R='\033[1;31m'; C_Y='\033[1;33m'; C_C='\033[1;36m'; C_0='\033[0m'
+CRON_MODE=0
+[[ "${1:-}" == "--cron" ]] && CRON_MODE=1
+
+if (( CRON_MODE == 0 )) && [[ -t 1 ]]; then
+  C_G='\033[1;32m'; C_R='\033[1;31m'; C_Y='\033[1;33m'; C_C='\033[1;36m'; C_0='\033[0m'
+else
+  C_G=''; C_R=''; C_Y=''; C_C=''; C_0=''
+fi
+
 STATE_DIR="/var/lib/ii-smart-heal"
+LOG_FILE="/var/log/ii-smart-heal.log"
 COOLDOWN_SEC=1800
 mkdir -p "$STATE_DIR" 2>/dev/null || true
 find "$STATE_DIR" -type f -mtime +7 -delete 2>/dev/null || true
+if [ -f "$LOG_FILE" ] && (( $(stat -c '%s' "$LOG_FILE" 2>/dev/null || echo 0) > 2097152 )); then
+  truncate -s 0 "$LOG_FILE" 2>/dev/null || true
+fi
+
+say() { (( CRON_MODE == 0 )) && echo -e "$*"; return 0; }
 
 if ! timeout 10 docker info >/dev/null 2>&1; then
-  echo -e "${C_R}[XX] Khong ket noi duoc Docker. Hay chay bang root/sudo.${C_0}"
+  echo -e "${C_R}[XX] [$(date '+%F %T')] Khong ket noi duoc Docker.${C_0}"
   exit 1
 fi
 
 exec 9>/run/ii-smart-heal.lock
 if ! flock -n 9; then
-  echo -e "${C_Y}[!!] Dang co mot tien trinh hoi phuc khac dang chay.${C_0}"
+  say "${C_Y}[!!] Dang co mot tien trinh hoi phuc khac dang chay.${C_0}"
   exit 0
 fi
 
-echo -e "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY SONG SONG & CUU TUN] ================${C_0}"
-echo "  [1/4] Dang doc danh sach folder & metadata container..."
+say "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY SONG SONG & CUU TUN] ================${C_0}"
+say "  [1/4] Dang doc danh sach folder & metadata container..."
 
 declare -A KNOWN_DIR
 while IFS= read -r cfile; do
@@ -206,7 +257,7 @@ while IFS='|' read -r cid cname cimg cst; do
   fi
 done < <(timeout 20 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}' 2>/dev/null || true)
 
-(( ${#ALL_CIDS[@]} == 0 )) && { echo "  -> Khong tim thay container nao tren VPS."; exit 0; }
+(( ${#ALL_CIDS[@]} == 0 )) && { say "  -> Khong tim thay container nao tren VPS."; exit 0; }
 
 DOCKER_ROOT=$(timeout 5 docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo "/var/lib/docker")
 DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
@@ -274,7 +325,7 @@ for a in "${ALL_NON_TUN[@]}"; do
   fi
 done
 
-echo "  [2/4] Da nap ${#ALL_CIDS[@]} containers (${#TUN_NAMES[@]} TUN | ${#APP_NAMES[@]} App). Dang quet kernel socket..."
+say "  [2/4] Da nap ${#ALL_CIDS[@]} containers (${#TUN_NAMES[@]} TUN | ${#APP_NAMES[@]} App). Dang quet kernel socket..."
 
 is_sensitive_app() {
   case "${1,,}${2,,}" in
@@ -350,15 +401,19 @@ for a in "${APP_NAMES[@]}"; do
   parent_tun="${APP_PARENT_TUN[$a]:-}"
 
   if is_sensitive_app "$a" "$img" || [[ "$rpol" == "no" ]]; then
-    if [[ "$st" == "running" && -n "$parent_tun" ]]; then
-      TUN_HAS_SENSITIVE_RUNNING["$parent_tun"]=1
-      if (( ${C_PID[$parent_tun]:-0} > 0 )) && (( $(count_netns_estab "${C_PID[$parent_tun]}") > 0 )); then
-        TUN_HAS_HEALTHY["$parent_tun"]=1
-      elif is_sensitive_app "$a" "$img" && ! [[ "${a,,}" =~ ^(myst|urnetwork) ]]; then
-        if ! tun_has_interface "$parent_tun"; then
+    if is_sensitive_app "$a" "$img"; then
+      if [[ "$st" != "running" ]]; then
+        TRUST_ALERTS+=("${KNOWN_DIR[$a]:-?} | $a (dang ${st} - giu Trust, kiem tra tay)")
+      elif [[ -n "$parent_tun" ]]; then
+        TUN_HAS_SENSITIVE_RUNNING["$parent_tun"]=1
+        if (( ${C_PID[$parent_tun]:-0} > 0 )) && (( $(count_netns_estab "${C_PID[$parent_tun]}") > 0 )); then
+          TUN_HAS_HEALTHY["$parent_tun"]=1
+        elif ! [[ "${a,,}" =~ ^(myst|urnetwork) ]] && ! tun_has_interface "$parent_tun"; then
           TRUST_ALERTS+=("${KNOWN_DIR[$a]:-?} | $a (running nhung $parent_tun mat tun0)")
         fi
       fi
+    elif [[ "$st" == "running" && -n "$parent_tun" && "${C_PID[$parent_tun]:-0}" -gt 0 ]] && (( $(count_netns_estab "${C_PID[$parent_tun]}") > 0 )); then
+      TUN_HAS_HEALTHY["$parent_tun"]=1
     fi
     SKIP_GUARD=$((SKIP_GUARD + 1)); continue
   fi
@@ -394,7 +449,7 @@ for a in "${APP_NAMES[@]}"; do
 done
 
 if (( ${#FIRST_PASS_ZERO[@]} > 0 )); then
-  echo "  -> Phat hien ${#FIRST_PASS_ZERO[@]} node tam thoi 0 ESTAB, doi 3s xac nhan lai..."
+  say "  -> Phat hien ${#FIRST_PASS_ZERO[@]} node tam thoi 0 ESTAB, doi 3s xac nhan lai..."
   sleep 3
   for a in "${FIRST_PASS_ZERO[@]}"; do
     pid="${C_PID[$a]:-0}"; pt="${APP_PARENT_TUN[$a]:-}"
@@ -411,7 +466,7 @@ fi
 declare -A PROXY_STATUS PROXY_REASON
 if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
   ERR_TUNS=("${!NEED_TUN_INSPECT[@]}")
-  echo "  [3/4] Dang doc cau hinh & check song song ${#ERR_TUNS[@]} TUN nghi van (8 luong, ~3-5s)..."
+  say "  [3/4] Dang doc cau hinh & check song song ${#ERR_TUNS[@]} TUN nghi van (8 luong, ~3-5s)..."
   cur_tun=""; saw_pf=0; p_raw=""; s5_a=""; s5_p=""; s5_u=""; s5_pw=""
 
   flush_proxy_rec() {
@@ -505,14 +560,14 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
     if (( ${#pids[@]} >= 8 )); then
       wait "${pids[@]}" 2>/dev/null || true
       done_cnt=$((done_cnt + ${#pids[@]}))
-      echo "     -> Da check ${done_cnt}/${total_prx} proxy..."
+      say "     -> Da check ${done_cnt}/${total_prx} proxy..."
       pids=()
     fi
   done
   if (( ${#pids[@]} > 0 )); then
     wait "${pids[@]}" 2>/dev/null || true
     done_cnt=$((done_cnt + ${#pids[@]}))
-    echo "     -> Da check xong ${done_cnt}/${total_prx} proxy."
+    say "     -> Da check xong ${done_cnt}/${total_prx} proxy."
   fi
 
   for f in "$PCHK_DIR"/*; do
@@ -522,7 +577,7 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
   done
   rm -rf "$PCHK_DIR"
 else
-  echo "  [3/4] Khong co TUN nao nghi van — bo qua buoc check proxy."
+  say "  [3/4] Khong co TUN nao nghi van — bo qua buoc check proxy."
 fi
 
 declare -A DEAD_FOLDER_CNT DEAD_FOLDER_REASON TUNS_RESTART_SET APPS_AFTER_TUN_SET APPS_ONLY_SET
@@ -572,31 +627,32 @@ for a in "${CANDIDATE_APPS[@]}"; do
   fi
 done
 
-echo -e "\n${C_C}--- [4/4] TONG HOP PHAN TICH ---${C_0}"
-echo -e " ${C_G}✔ Node dang chay tot (Giu nguyen 100%)          :${C_0} ${HEALTHY_BEFORE}"
-echo -e " ${C_Y}⏸ Bo qua (Trust/Restart=no/<120s/Cooldown)       :${C_0} $((SKIP_GUARD + SKIP_NEW + SKIP_COOLDOWN)) (CD=${SKIP_COOLDOWN}, Ngoai luong=${SKIP_UNRELATED})"
-echo -e " ${C_R}✖ Node Proxy LOI/HET DATA (BO QUA KHONG RESTART):${C_0} ${DEAD_PROXY_COUNT}"
-echo -e " ${C_C}↻ Node Proxy SONG can cuu (TUN treo DNS/Lech)   :${C_0} ${#RECOVERED_TARGETS[@]} App (Lech netns: ${DESYNC_COUNT} | Kem ${#TUNS_TO_RESTART[@]} TUN treo)"
+say "\n${C_C}--- [4/4] TONG HOP PHAN TICH ---${C_0}"
+say " ${C_G}✔ Node dang chay tot (Giu nguyen 100%)          :${C_0} ${HEALTHY_BEFORE}"
+say " ${C_Y}⏸ Bo qua (Trust/Restart=no/<120s/Cooldown)       :${C_0} $((SKIP_GUARD + SKIP_NEW + SKIP_COOLDOWN)) (CD=${SKIP_COOLDOWN}, Ngoai luong=${SKIP_UNRELATED})"
+say " ${C_R}✖ Node Proxy LOI/HET DATA (BO QUA KHONG RESTART):${C_0} ${DEAD_PROXY_COUNT}"
+say " ${C_C}↻ Node Proxy SONG can cuu (TUN treo DNS/Lech)   :${C_0} ${#RECOVERED_TARGETS[@]} App (Lech netns: ${DESYNC_COUNT} | Kem ${#TUNS_TO_RESTART[@]} TUN treo)"
 
-if (( ${#TRUST_ALERTS[@]} > 0 )); then
-  echo -e "\n${C_Y}--- [TRUST AUDIT] Canh bao App nhay cam mat tun0 (KHONG TU RESTART) ---${C_0}"
-  printf '  [!] %s\n' "${TRUST_ALERTS[@]}"
-fi
-
-if (( DEAD_PROXY_COUNT > 0 )); then
-  echo -e "\n${C_R}--- Cac Folder bi loi Proxy (KHONG DONG CHAM) ---${C_0}"
-  for fd in "${!DEAD_FOLDER_CNT[@]}"; do
-    echo -e "  ${C_R}[!]${C_0} ${fd} (${DEAD_FOLDER_CNT[$fd]} node) -> ${C_Y}${DEAD_FOLDER_REASON[$fd]}${C_0}"
-  done
+if (( CRON_MODE == 0 )); then
+  if (( ${#TRUST_ALERTS[@]} > 0 )); then
+    echo -e "\n${C_Y}--- [TRUST AUDIT] Canh bao App nhay cam can kiem tra tay (KHONG TU RESTART) ---${C_0}"
+    printf '  [!] %s\n' "${TRUST_ALERTS[@]}"
+  fi
+  if (( DEAD_PROXY_COUNT > 0 )); then
+    echo -e "\n${C_R}--- Cac Folder bi loi Proxy (KHONG DONG CHAM) ---${C_0}"
+    for fd in "${!DEAD_FOLDER_CNT[@]}"; do
+      echo -e "  ${C_R}[!]${C_0} ${fd} (${DEAD_FOLDER_CNT[$fd]} node) -> ${C_Y}${DEAD_FOLDER_REASON[$fd]}${C_0}"
+    done
+  fi
 fi
 
 if (( ${#RECOVERED_TARGETS[@]} == 0 && ${#TUNS_TO_RESTART[@]} == 0 )); then
-  echo -e "\n${C_G}=== [SKIP] KHONG CO NODE PROXY LIVE NAO CAN RESTART — GIU NGUYEN 100%! ===${C_0}\n"
+  say "\n${C_G}=== [SKIP] KHONG CO NODE PROXY LIVE NAO CAN RESTART — GIU NGUYEN 100%! ===${C_0}\n"
   exit 0
 fi
 
 if (( HEALTHY_BEFORE == 0 && ${#TUN_NAMES[@]} >= 20 && ${#RECOVERED_TARGETS[@]} > (${#TUN_NAMES[@]} / 2) )); then
-  echo -e "\n${C_R}[SAFETY ABORT] Phat hien >50% node (${#RECOVERED_TARGETS[@]}/${#TUN_NAMES[@]}) loi cung luc voi HEALTHY_BEFORE=0 -> Tu dong DUNG!${C_0}\n"
+  echo -e "\n${C_R}[SAFETY ABORT] [$(date '+%F %T')] Phat hien >50% node (${#RECOVERED_TARGETS[@]}/${#TUN_NAMES[@]}) loi voi HEALTHY_BEFORE=0 -> DUNG an toan!${C_0}\n"
   exit 1
 fi
 
@@ -609,7 +665,7 @@ smart_restart_one() {
     if [ -r "$pfile" ]; then
       pid=$(<"$pfile")
       if is_pid_wedged "$pid"; then
-        echo "    -> [UNWEDGE SHIM] $name (pid=$pid)"
+        say "    -> [UNWEDGE SHIM] $name (pid=$pid)"
         pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
         sleep 2
         timeout 15 docker start "$name" >/dev/null 2>&1 || timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1 || true
@@ -618,7 +674,7 @@ smart_restart_one() {
     fi
   fi
   if ! timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1; then
-    echo "    -> [TIMEOUT -> UNWEDGE SHIM] $name"
+    say "    -> [TIMEOUT -> UNWEDGE SHIM] $name"
     [[ ${#cid} -eq 64 ]] && pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
     sleep 2
     timeout 15 docker start "$name" >/dev/null 2>&1 || true
@@ -626,11 +682,11 @@ smart_restart_one() {
 }
 
 if (( ${#TUNS_TO_RESTART[@]} > 0 )); then
-  echo -e "\n${C_Y}[Buoc 1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN treo DNS/mat tun0...${C_0}"
+  say "\n${C_Y}[Buoc 1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN treo DNS/mat tun0...${C_0}"
   idx=0
   for t in "${TUNS_TO_RESTART[@]}"; do
     idx=$((idx + 1))
-    echo "  -> [$idx/${#TUNS_TO_RESTART[@]}] Restart TUN: $t"
+    say "  -> [$idx/${#TUNS_TO_RESTART[@]}] Restart TUN: $t"
     smart_restart_one "$t"
     echo "$NOW_TS" > "${STATE_DIR}/${t}.cd" 2>/dev/null || true
     sleep 0.5
@@ -639,34 +695,38 @@ if (( ${#TUNS_TO_RESTART[@]} > 0 )); then
 fi
 
 if (( ${#APPS_AFTER_TUN[@]} > 0 )); then
-  echo -e "${C_Y}[Buoc 2/3] Dang dong bo lai ${#APPS_AFTER_TUN[@]} App theo TUN moi...${C_0}"
+  say "${C_Y}[Buoc 2/3] Dang dong bo lai ${#APPS_AFTER_TUN[@]} App theo TUN moi...${C_0}"
   idx=0
   for a in "${APPS_AFTER_TUN[@]}"; do
     idx=$((idx + 1))
-    echo "  -> [$idx/${#APPS_AFTER_TUN[@]}] Restart App: $a"
+    say "  -> [$idx/${#APPS_AFTER_TUN[@]}] Restart App: $a"
     smart_restart_one "$a"
     sleep 0.3
   done
 fi
 
 if (( ${#APPS_ONLY[@]} > 0 )); then
-  echo -e "${C_Y}[Buoc 3/3] Dang hoi phuc ${#APPS_ONLY[@]} App (GIU NGUYEN TUN co app anh em song)...${C_0}"
+  say "${C_Y}[Buoc 3/3] Dang hoi phuc ${#APPS_ONLY[@]} App (GIU NGUYEN TUN co app anh em song)...${C_0}"
   idx=0
   for a in "${APPS_ONLY[@]}"; do
     idx=$((idx + 1))
-    echo "  -> [$idx/${#APPS_ONLY[@]}] Restart App: $a"
+    say "  -> [$idx/${#APPS_ONLY[@]}] Restart App: $a"
     smart_restart_one "$a"
     sleep 0.3
   done
 fi
 
-echo -e "\n${C_C}================ [PHAN 3: CHO 18 GIAY & NGHIEM THU CHUAN XAC] ================${C_0}"
-echo -n "  Dang cho cac node bat tay Proxy:"
-for sec in 3 6 9 12 15 18; do
-  sleep 3
-  echo -n " ${sec}s..."
-done
-echo " Xong!"
+say "\n${C_C}================ [PHAN 3: CHO 18 GIAY & NGHIEM THU CHUAN XAC] ================${C_0}"
+if (( CRON_MODE == 0 )); then
+  echo -n "  Dang cho cac node bat tay Proxy:"
+  for sec in 3 6 9 12 15 18; do
+    sleep 3
+    echo -n " ${sec}s..."
+  done
+  echo " Xong!"
+else
+  sleep 18
+fi
 
 declare -A V_ST V_PID
 while IFS='|' read -r vid vname vst; do
@@ -714,6 +774,11 @@ for r in "${RECOVERED_TARGETS[@]}"; do
   fi
 done
 
+if (( CRON_MODE == 1 )); then
+  echo "[$(date '+%F %T')] [SMARTHEAL] TUN_restarted=${#TUNS_TO_RESTART[@]} | Recovered=${rec_ok}/${#RECOVERED_TARGETS[@]} | Failed=${rec_fail} | DeadProxy=${DEAD_PROXY_COUNT} | CollateralErr=${collateral_err}"
+  exit 0
+fi
+
 echo -e " ${C_G}✔ Node khoe ban dau bi anh huong :${C_0} ${collateral_err} (An toan tuyet doi)"
 echo -e " ${C_G}✔ Node da hoi phuc thanh cong    :${C_0} ${rec_ok} / ${#RECOVERED_TARGETS[@]}"
 echo -e " $([ $rec_fail -eq 0 ] && echo -e "${C_G}" || echo -e "${C_R}")✖ Node van 0 ESTAB sau 18s     :${C_0} ${rec_fail}"
@@ -738,9 +803,27 @@ if (( rec_fail > 0 )); then
 else
   echo -e "\n${C_G}=== HOAN HAO! 100% NODE PROXY LIVE DA KET NOI & CHAY ON DINH! ===${C_0}\n"
 fi
-EOF_SMARTHEAL_V4
+EOF_SMARTHEAL_V5
+
 chmod +x /usr/local/bin/ii-smart-heal.sh
 ln -sf /usr/local/bin/ii-smart-heal.sh /usr/bin/ii-smart-heal
+
+CRON_F="/etc/cron.d/internetincome"
+if [ -f "$CRON_F" ]; then
+  if grep -q "ii-smart-heal.sh" "$CRON_F"; then
+    if ! grep -q "ii-smart-heal.sh --cron" "$CRON_F"; then
+      sed -i 's|.*ii-smart-heal.sh.*|20 */2 * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>\&1|' "$CRON_F"
+      echo -e "  ${C_G}[FIXED]${C_0} Da cap nhat cron ii-smart-heal.sh --cron (2h/lan)"
+    else
+      echo -e "  ${C_D}[SKIP]${C_0}  Cron ii-smart-heal.sh --cron da san sang"
+    fi
+  else
+    echo "20 */2 * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1" >> "$CRON_F"
+    chmod 644 "$CRON_F"
+    echo -e "  ${C_G}[FIXED]${C_0} Da bat tu dong cuu TUN treo 24/7 trong cron (2h/lan)"
+  fi
+fi
+
 /usr/local/bin/ii-smart-heal.sh
-II_MASTER_OPTIMIZE_HEAL_V4
+II_MASTER_OPTIMIZE_HEAL
 ```
