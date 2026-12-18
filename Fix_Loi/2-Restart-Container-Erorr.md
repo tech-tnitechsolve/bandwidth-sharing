@@ -1,7 +1,7 @@
 # Restart lại folder được chỉ định
 
 ```
-curl -4 -fsSL --connect-timeout 5 -m 15 "https://raw.githubusercontent.com/tech-tnitechsolve/bandwidth-sharing/main/List_Proxy/fix_bandwidth.sh?v=$(date +%s)" -o fix_bandwidth.sh && sed -i 's/\r$//' fix_bandwidth.sh && chmod +x fix_bandwidth.sh && ./fix_bandwidth.sh
+curl -4 -fsSL --retry 2 --connect-timeout 5 -m 15 "https://raw.githubusercontent.com/tech-tnitechsolve/bandwidth-sharing/main/List_Proxy/fix_bandwidth.sh?v=$(date +%s)" -o .fix_bw.tmp && sed -i 's/\r$//' .fix_bw.tmp && bash -n .fix_bw.tmp && chmod +x .fix_bw.tmp && mv -f .fix_bw.tmp fix_bandwidth.sh && sudo ./fix_bandwidth.sh --fix-sensitive
 ```
 
 # Khôi Phục lại Folder khi xóa nhầm
