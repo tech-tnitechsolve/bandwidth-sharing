@@ -1,35 +1,50 @@
 #!/usr/bin/env bash
 ################################################################################
-# Tên file   : fix_bandwidth.sh (Hardened One-Shot Edition)
-# Mục đích   : Đánh thức an toàn các node bị kẹt/treo socket trong 1 folder
+# Tên file   : fix_bandwidth.sh (V2 - Hardened Single-Folder Edition)
+# Mục đích   : Tự kiểm tra & đánh thức chuẩn xác node lỗi trong ĐÚNG 1 folder
 # Đặc tính   :
-#   - Đo thụ động qua Kernel theo từng PID container (Zero-Probe, không lộ IP)
-#   - Cô lập 100% trong thư mục hiện tại (không ảnh hưởng folder khác)
-#   - Giữ nguyên TUN, tôn trọng FlapGuard / Proxy-Dead / Restart Policy gốc
-#   - Chỉ restart tối đa 1 lần (có cooldown 300s chống spam restart gây ban)
+#   - Cô lập 100% trong thư mục hiện tại (containernames.txt)
+#   - Tự cứu cả TUN bị treo DNS / mất tun0 / lệch netns (TUN -> sleep 3 -> APP)
+#   - Bảo vệ Trust Account: Mặc định KHÔNG tự restart nhóm app nhạy cảm
+#   - Check Proxy trước khi cứu (IP-Auth chỉ check TCP port, Zero-External-Probe)
+#   - Chạy nhẹ (renice 19, đọc /proc trực tiếp), mọi lệnh Docker đều có timeout
 ################################################################################
 set -uo pipefail
 
-# 1. Tự động nâng quyền sudo nếu đang chạy bằng user thường
 if [ "$EUID" -ne 0 ]; then
   exec sudo bash "$0" "$@"
 fi
 
+renice -n 19 -p $$ >/dev/null 2>&1 || true
+command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
+
 C_G='\033[0;32m'; C_Y='\033[0;33m'; C_B='\033[0;34m'; C_R='\033[0;31m'; C_C='\033[0;36m'; C_0='\033[0m'
 
 FORCE_RESTART=0
+FIX_SENSITIVE=0
 COOLDOWN_SEC=300
 WAIT_VERIFY_SEC=20
 
 for arg in "$@"; do
   case "$arg" in
-    --force) FORCE_RESTART=1 ;;
+    --force)         FORCE_RESTART=1 ;;
+    --fix-sensitive) FIX_SENSITIVE=1 ;;
+    -h|--help)
+      echo "Cach dung: sudo bash $0 [--force] [--fix-sensitive]"
+      echo "  --force          Bo qua cooldown 300s chong spam restart"
+      echo "  --fix-sensitive  Cho phep tac dong ca app nhay cam (mac dinh BO QUA de giu Trust)"
+      exit 0 ;;
   esac
 done
 
 if [ ! -f "containernames.txt" ]; then
   echo -e "${C_R}[LỖI] Không tìm thấy file containernames.txt trong thư mục này!${C_0}"
-  echo -e "${C_Y}Hãy chắc chắn bạn đặt file fix_bandwidth.sh trong cùng folder với internetIncome.sh.${C_0}"
+  echo -e "${C_Y}Hãy đặt fix_bandwidth.sh cùng thư mục với internetIncome.sh.${C_0}"
+  exit 1
+fi
+
+if ! timeout 10 docker info >/dev/null 2>&1; then
+  echo -e "${C_R}[LỖI] Không thể kết nối Docker daemon.${C_0}"
   exit 1
 fi
 
@@ -42,7 +57,6 @@ if [ -f "process.pid" ]; then
   fi
 fi
 
-# Khóa flock riêng theo thư mục hiện tại để tránh chạy đè 2 tiến trình cùng lúc
 LOCK_HASH=$(printf '%s' "$PWD" | md5sum 2>/dev/null | awk '{print $1}' || echo "default")
 exec 9>"/tmp/ii-fix-bandwidth-${LOCK_HASH}.lock"
 if ! flock -n 9; then
@@ -52,227 +66,499 @@ fi
 
 STATE_DIR="/var/lib/ii-fix-bandwidth"
 mkdir -p "$STATE_DIR" 2>/dev/null || true
-find "$STATE_DIR" -name '*.last' -mtime +1 -delete 2>/dev/null || true
+find "$STATE_DIR" -name '*.last' -mtime +2 -delete 2>/dev/null || true
 
 is_infra_container() {
   local name="$1" img="$2"
-  case "$name" in
-    tun*|gluetun*|hev*|tun2proxy*|dind*|adnadedind*|internetincomewatchtower*)
-      return 0 ;;
+  case "${name,,}" in
+    tun*|gluetun*|hev*|tun2proxy*|dind*|adnadedind*|internetincomewatchtower*) return 0 ;;
   esac
-  case "$img" in
-    *tun2proxy*|*tun2socks*|*hev-socks5-tunnel*|*gluetun*|*docker:cli*|*watchtower*)
+  case "${img,,}" in
+    *tun2proxy*|*tun2socks*|*hev-socks5-tunnel*|*gluetun*|*docker:cli*|*watchtower*) return 0 ;;
+  esac
+  return 1
+}
+
+is_sensitive_app() {
+  local name="$1" img="${2:-}"
+  case "${name,,}${img,,}" in
+    *honey*|*pawns*|*packetstream*|*packetshare*|*earnfm*|*earnapp*|*depinext*|*ebesucher*|*adnade*|*grass*|*gradient*|*nodepay*|*dawn*|*titan*|*uprock*|*customchrome*|*customfirefox*)
       return 0 ;;
   esac
   return 1
 }
 
 is_heavy_app() {
-  local name="$1"
-  case "$name" in
-    ebesucher*|adnade*|depinext*|uprock*|customchrome*|customfirefox*)
-      return 0 ;;
+  case "${1,,}" in
+    ebesucher*|adnade*|depinext*|uprock*|customchrome*|customfirefox*) return 0 ;;
   esac
   return 1
 }
 
+is_udp_app() {
+  case "${1,,}" in
+    myst*|urnetwork*) return 0 ;;
+  esac
+  return 1
+}
+
+is_pid_wedged() {
+  local pid="${1:-0}" line tail
+  pid="${pid//[^0-9]/}"
+  (( ${pid:-0} <= 0 )) && return 0
+  [ -r "/proc/${pid}/stat" ] || return 0
+  read -r line < "/proc/${pid}/stat" 2>/dev/null || return 0
+  tail="${line##*) }"
+  [[ "${tail:0:1}" == "Z" || "${tail:0:1}" == "X" ]] && return 0
+  return 1
+}
+
+tun_has_interface() {
+  local t="$1" tpid="${C_PID[$1]:-0}"
+  [[ "${C_ST[$t]:-}" == "running" && "$tpid" -gt 0 ]] || return 1
+  is_pid_wedged "$tpid" && return 1
+  awk '/tun[0-9]*:|tap[0-9]*:|wg[0-9]*:/{f=1} END{exit (f?0:1)}' "/proc/${tpid}/net/dev" 2>/dev/null
+}
+
 in_flapguard_cooldown() {
-  local name="$1"
-  local f="/var/lib/ii-flapguard/${name}.state"
+  local f="/var/lib/ii-flapguard/${1}.state"
   [ -f "$f" ] || return 1
   local _rc _t stopped_at
   read -r _rc _t stopped_at < "$f" 2>/dev/null || return 1
   [ "${stopped_at:-0}" -gt 0 ] 2>/dev/null
 }
 
-in_repocket_proxy_dead() {
-  local name="$1"
-  local f="/var/lib/ii-repocket-watchdog/${name}.state"
-  [ -f "$f" ] || return 1
-  local _fc _la cooldown_until last_err now
-  read -r _fc _la cooldown_until last_err < "$f" 2>/dev/null || return 1
-  now=$(date +%s)
-  [ "${last_err:-}" = "PROXY_DEAD" ] && [ "$now" -lt "${cooldown_until:-0}" ] 2>/dev/null
-}
-
 in_recent_fix_cooldown() {
   [ "$FORCE_RESTART" -eq 1 ] && return 1
-  local name="$1"
-  local f="$STATE_DIR/${name}.last"
+  local f="$STATE_DIR/${1}.last"
   [ -f "$f" ] || return 1
-  local last_ts now elapsed
+  local last_ts elapsed
   last_ts=$(cat "$f" 2>/dev/null || echo 0)
-  now=$(date +%s)
-  elapsed=$(( now - last_ts ))
+  elapsed=$(( NOW - last_ts ))
   [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt "$COOLDOWN_SEC" ]
 }
 
-# Đếm chuẩn xác số socket ESTAB thuộc riêng PID của container (không dính app anh em chung TUN)
-count_container_estab() {
-  local cname="$1" net_pid="$2"
+count_netns_estab() {
+  local pid="$1"
+  (( ${pid:-0} > 0 )) || { echo 0; return; }
+  awk 'FNR>1 && $4=="01" && $3 !~ /^(0100007F|00000000000000000000000001000000|0000000000000000FFFF00000100007F):/ {c++} END{print c+0}' \
+    "/proc/${pid}/net/tcp" "/proc/${pid}/net/tcp6" 2>/dev/null || echo 0
+}
+
+count_worker_estab() {
+  local w="$1" pid="$2" pt="${3:-}"
+  local ns_cnt
+  ns_cnt=$(count_netns_estab "$pid")
+  # Neu netns co 0 ESTAB hoac chi co duy nhat 1 app tren TUN -> khong can docker top / nsenter ss
+  if (( ns_cnt == 0 )) || [[ -z "$pt" ]] || (( ${TUN_APP_CNT[$pt]:-1} <= 1 )); then
+    echo "$ns_cnt"
+    return
+  fi
+  # Chi khi co >=2 app dung chung 1 TUN va netns co >0 ESTAB moi tach PID bang ss
   local c_pids pid_group ss_out cnt
-  [[ "${net_pid:-0}" -gt 0 ]] 2>/dev/null || { echo 0; return; }
-  c_pids=$(docker top "$cname" -eo pid 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)
-  [ -z "$c_pids" ] && { echo 0; return; }
+  c_pids=$(timeout 5 docker top "$w" -eo pid 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)
+  [ -z "$c_pids" ] && { echo "$ns_cnt"; return; }
   pid_group=$(printf '%s\n' "$c_pids" | paste -sd'|' -)
-  ss_out=$(nsenter -t "$net_pid" -n ss -tunap 2>/dev/null | awk '$2 == "ESTAB"' || true)
+  ss_out=$(timeout 5 nsenter -t "$pid" -n ss -tunap 2>/dev/null | awk '$2 == "ESTAB"' || true)
   [ -z "$ss_out" ] && { echo 0; return; }
   cnt=$(printf '%s\n' "$ss_out" | grep -cE "pid=(${pid_group})([^0-9]|$)" || true)
   cnt=${cnt//[^0-9]/}
   echo "${cnt:-0}"
 }
 
+smart_restart_one() {
+  local mode="$1" name="$2" cid="${C_ID[$2]:-}" pid="${C_PID[$2]:-0}"
+  if [[ "$mode" == "start" ]]; then
+    if ! timeout 15 docker start "$name" >/dev/null 2>&1; then
+      [ -n "$cid" ] && pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
+      sleep 2
+      timeout 15 docker start "$name" >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+  if (( pid > 0 )) && is_pid_wedged "$pid"; then
+    [ -n "$cid" ] && pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
+    sleep 2
+    timeout 15 docker start "$name" >/dev/null 2>&1 || timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if ! timeout 15 docker restart -t 2 "$name" >/dev/null 2>&1; then
+    [ -n "$cid" ] && pkill -9 -f "containerd-shim.*${cid}" 2>/dev/null || true
+    sleep 2
+    timeout 15 docker start "$name" >/dev/null 2>&1 || true
+  fi
+}
+
 echo -e "\n${C_B}======================================================================${C_0}"
-echo -e "${C_B}>>> [GIAI ĐOẠN 1/3] QUÉT & KIỂM TRA AN TOÀN TRONG THƯ MỤC HIỆN TẠI <<<${C_0}"
+echo -e "${C_B}>>> [GIAI ĐOẠN 1/3] QUÉT THÔNG MINH TRONG THƯ MỤC HIỆN TẠI (V2) <<<${C_0}"
 echo -e "${C_C}    Thư mục: $PWD${C_0}"
 echo -e "${C_B}======================================================================${C_0}"
 
-WORKERS=()
-INFRA_KEPT=0
-
-while IFS= read -r cname || [ -n "$cname" ]; do
-  cname=$(echo "$cname" | tr -d '\r' | xargs)
-  [ -z "$cname" ] && continue
-  [[ "$cname" == \#* ]] && continue
-
-  cimg=$(docker inspect -f '{{.Config.Image}}' "$cname" 2>/dev/null || echo "")
-  if [ -z "$cimg" ]; then
-    echo -e "-> [${cname}] ${C_Y}Không tồn tại trong Docker (bỏ qua)${C_0}"
-    continue
-  fi
-
-  if is_infra_container "$cname" "$cimg"; then
-    INFRA_KEPT=$((INFRA_KEPT + 1))
-    continue
-  fi
-
-  WORKERS+=("$cname")
-done < "containernames.txt"
-
-echo -e "-> Giữ nguyên hoàn toàn ${C_G}${INFRA_KEPT}${C_0} container hạ tầng (TUN/Gluetun/DinD)."
-
-if [ ${#WORKERS[@]} -eq 0 ]; then
-  echo -e "${C_Y}Không phát hiện container Platform nào trong containernames.txt.${C_0}"
+mapfile -t RAW_NAMES < <(sed 's/\r$//' containernames.txt | awk 'NF && $1 !~ /^#/{if(!seen[$1]++) print $1}')
+if (( ${#RAW_NAMES[@]} == 0 )); then
+  echo -e "${C_Y}containernames.txt đang trống.${C_0}"
   exit 0
 fi
 
-declare -A TUN_JUST_STARTED
-declare -A SKIP_REASON
-declare -A DID_RESTART_MAP
-NEED_WAIT=0
-ACTION_COUNT=0
-EARNAPP_LOG_CLEANED=0
-NOW=$(date +%s)
+declare -A C_ID C_IMG C_ST C_PID C_START C_NET C_RPOL ID_TO_NAME TUN_APP_CNT TUN_APPS_LIST
+WORKERS=()
+INFRA_NAMES=()
+INFRA_KEPT=0
+MISSING_CNT=0
 
-for w in "${WORKERS[@]}"; do
-  info=$(docker inspect -f '{{.State.Status}}|{{.State.Pid}}|{{.State.StartedAt}}|{{.HostConfig.NetworkMode}}' "$w" 2>/dev/null || echo "")
-  if [ -z "$info" ]; then
-    SKIP_REASON["$w"]="Không tìm thấy container"
+# Bulk inspect 1 lan cho toan bo container trong folder (toi da 50/batch, co timeout)
+while IFS='|' read -r cid cname cimg cst cpid cstart cnet crpol; do
+  [[ -z "$cid" ]] && continue
+  cname="${cname#/}"
+  C_ID["$cname"]="$cid"; ID_TO_NAME["$cid"]="$cname"
+  C_IMG["$cname"]="$cimg"; C_ST["$cname"]="$cst"; C_PID["$cname"]="${cpid:-0}"
+  C_START["$cname"]="$cstart"; C_NET["$cname"]="$cnet"; C_RPOL["$cname"]="$crpol"
+done < <(printf '%s\n' "${RAW_NAMES[@]}" | xargs -r -n 50 timeout 15 docker inspect --type container \
+  --format '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{.State.Pid}}|{{.State.StartedAt}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || true)
+
+EXTRA_PARENTS=()
+for cn in "${RAW_NAMES[@]}"; do
+  if [[ -z "${C_ID[$cn]:-}" ]]; then
+    echo -e "-> [${cn}] ${C_Y}Không tồn tại trong Docker (bỏ qua)${C_0}"
+    MISSING_CNT=$((MISSING_CNT + 1))
     continue
   fi
+  if is_infra_container "$cn" "${C_IMG[$cn]}"; then
+    INFRA_KEPT=$((INFRA_KEPT + 1))
+    INFRA_NAMES+=("$cn")
+  else
+    WORKERS+=("$cn")
+    netm="${C_NET[$cn]:-}"
+    if [[ "$netm" == container:* ]]; then
+      pref="${netm#container:}"
+      [[ -z "${C_ID[$pref]:-}" && -z "${ID_TO_NAME[$pref]:-}" ]] && EXTRA_PARENTS+=("$pref")
+    fi
+  fi
+done
 
-  IFS='|' read -r status pid started_at net_mode <<< "$info"
+if (( ${#EXTRA_PARENTS[@]} > 0 )); then
+  while IFS='|' read -r cid cname cimg cst cpid cstart cnet crpol; do
+    [[ -z "$cid" ]] && continue
+    cname="${cname#/}"
+    C_ID["$cname"]="$cid"; ID_TO_NAME["$cid"]="$cname"
+    C_IMG["$cname"]="$cimg"; C_ST["$cname"]="$cst"; C_PID["$cname"]="${cpid:-0}"
+    C_START["$cname"]="$cstart"; C_NET["$cname"]="$cnet"; C_RPOL["$cname"]="$crpol"
+    INFRA_NAMES+=("$cname")
+  done < <(printf '%s\n' "${EXTRA_PARENTS[@]}" | sort -u | xargs -r -n 20 timeout 15 docker inspect --type container \
+    --format '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{.State.Pid}}|{{.State.StartedAt}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || true)
+fi
 
-  # 1. Tôn trọng các cơ chế tự vệ của setup_vps.sh (tuyệt đối không gỡ ép)
+declare -A WORKER_PARENT_TUN
+for w in "${WORKERS[@]}"; do
+  netm="${C_NET[$w]:-}"
+  if [[ "$netm" == container:* ]]; then
+    pref="${netm#container:}"
+    pt="${ID_TO_NAME[$pref]:-$pref}"
+    WORKER_PARENT_TUN["$w"]="$pt"
+    TUN_APP_CNT["$pt"]=$(( ${TUN_APP_CNT[$pt]:-0} + 1 ))
+    TUN_APPS_LIST["$pt"]="${TUN_APPS_LIST[$pt]:+${TUN_APPS_LIST[$pt]} }${w}"
+  fi
+done
+
+echo -e "-> Theo dõi ${C_G}${INFRA_KEPT}${C_0} container hạ tầng (chỉ động tới nếu TUN chết/treo DNS) & ${C_G}${#WORKERS[@]}${C_0} node App."
+(( ${#WORKERS[@]} == 0 )) && { echo -e "${C_Y}Không có container App nào trong containernames.txt.${C_0}"; exit 0; }
+
+NOW=$(date +%s)
+declare -A SKIP_REASON WORKER_ACTION DID_RESTART_MAP TUN_HAS_HEALTHY TUN_HAS_SENSITIVE PROXY_STATUS PROXY_REASON TUN_PROXY_RAW
+FIRST_PASS_ZERO=()
+CANDIDATES=()
+NEED_PROXY_CHK=()
+NEED_PROXY_SET=()
+
+for w in "${WORKERS[@]}"; do
+  st="${C_ST[$w]}"
+  pid="${C_PID[$w]}"
+  img="${C_IMG[$w]}"
+  rpol="${C_RPOL[$w]}"
+  pt="${WORKER_PARENT_TUN[$w]:-}"
+
   if in_flapguard_cooldown "$w"; then
-    echo -e "-> [$w] ${C_Y}[BỎ QUA AN TOÀN] Đang trong thời gian khóa FlapGuard 12h${C_0}"
+    echo -e "-> [$w] ${C_Y}[BỎ QUA AN TOÀN] Đang khóa FlapGuard 12h${C_0}"
     SKIP_REASON["$w"]="Đang cooldown FlapGuard 12h"
     continue
   fi
 
-  if in_repocket_proxy_dead "$w"; then
-    echo -e "-> [$w] ${C_Y}[BỎ QUA AN TOÀN] Proxy nguồn đang chết (Repocket Watchdog tạm dừng)${C_0}"
-    SKIP_REASON["$w"]="Proxy nguồn đang chết"
+  if (( FIX_SENSITIVE == 0 )) && is_sensitive_app "$w" "$img"; then
+    if [[ "$st" == "running" && -n "$pt" ]]; then
+      TUN_HAS_SENSITIVE["$pt"]=1
+      if tun_has_interface "$pt" && (( $(count_netns_estab "${C_PID[$pt]:-0}") > 0 )); then
+        TUN_HAS_HEALTHY["$pt"]=1
+      fi
+    fi
+    if [[ "$st" != "running" ]]; then
+      echo -e "-> [$w] ${C_Y}[BẢO VỆ TRUST] App nhạy cảm đang ${st} (thêm --fix-sensitive nếu muốn bật)${C_0}"
+      SKIP_REASON["$w"]="Bảo vệ Trust (đang ${st})"
+    else
+      conns=$(count_worker_estab "$w" "$pid" "$pt")
+      if (( conns > 0 )) || is_udp_app "$w"; then
+        echo -e "-> [$w] ${C_G}[GIỮ NGUYÊN] App nhạy cảm đang hoạt động (${conns} ESTAB)${C_0}"
+        SKIP_REASON["$w"]="Bảo vệ Trust (đang ổn: ${conns} ESTAB)"
+      else
+        echo -e "-> [$w] ${C_Y}[CẢNH BÁO TRUST] App nhạy cảm đang 0 ESTAB (KHÔNG tự restart để tránh ban)${C_0}"
+        SKIP_REASON["$w"]="Bảo vệ Trust (0 ESTAB - kiểm tra tay)"
+      fi
+    fi
     continue
   fi
 
-  # 2. Kiểm tra TUN/Gluetun cha thực tế qua NetworkMode (nếu có)
-  if [[ "$net_mode" =~ ^container:(.+)$ ]]; then
-    parent_tun="${BASH_REMATCH[1]}"
-    tun_status=$(docker inspect -f '{{.State.Status}}' "$parent_tun" 2>/dev/null || echo "missing")
-    if [ "$tun_status" = "missing" ]; then
-      echo -e "-> [$w] ${C_R}[BỎ QUA] Tunnel cha $parent_tun không tồn tại${C_0}"
-      SKIP_REASON["$w"]="Thiếu Tunnel cha $parent_tun"
-      continue
-    elif [ "$tun_status" != "running" ]; then
-      echo -e "-> Tunnel cha $parent_tun đang [${tun_status^^}] -> ${C_Y}Bật lại Tunnel (1 lần)...${C_0}"
-      docker start "$parent_tun" >/dev/null 2>&1 || true
-      TUN_JUST_STARTED["$parent_tun"]=1
-      sleep 4
-      tun_status_after=$(docker inspect -f '{{.State.Status}}' "$parent_tun" 2>/dev/null || echo "unknown")
-      if [ "$tun_status_after" != "running" ]; then
-        echo -e "-> [$w] ${C_R}[BỎ QUA] Tunnel cha $parent_tun bật không lên${C_0}"
-        SKIP_REASON["$w"]="Tunnel cha $parent_tun lỗi"
-        continue
-      fi
-    elif [ -n "${TUN_JUST_STARTED[$parent_tun]:-}" ]; then
-      # Tunnel vừa được bật ở node trước đó, chờ nhẹ để đồng bộ
-      sleep 1
-    fi
+  if [[ "$rpol" == "no" && "$FORCE_RESTART" -eq 0 ]]; then
+    echo -e "-> [$w] ${C_Y}[BỎ QUA AN TOÀN] RestartPolicy=no${C_0}"
+    SKIP_REASON["$w"]="RestartPolicy=no"
+    continue
   fi
 
-  # 3. Kiểm tra cooldown chống restart liên tiếp nếu vừa chạy script xong
   if in_recent_fix_cooldown "$w"; then
-    # Nếu hiện tại đã lên kết nối thì xóa cooldown, giữ nguyên
-    if [ "$status" = "running" ]; then
-      conns=$(count_container_estab "$w" "$pid")
-      if [ "$conns" -gt 0 ]; then
+    if [[ "$st" == "running" ]] && ! is_pid_wedged "$pid"; then
+      conns=$(count_worker_estab "$w" "$pid" "$pt")
+      if (( conns > 0 )); then
         rm -f "$STATE_DIR/${w}.last" 2>/dev/null || true
+        [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
         echo -e "-> [$w] Đang có [${C_G}${conns}${C_0}] kết nối sống -> ${C_G}Cắn data tốt (GIỮ NGUYÊN)${C_0}"
         continue
       fi
     fi
-    echo -e "-> [$w] ${C_Y}[BỎ QUA] Vừa được đánh thức chưa tới ${COOLDOWN_SEC}s (chống spam restart)${C_0}"
-    SKIP_REASON["$w"]="Vừa đánh thức < ${COOLDOWN_SEC}s"
+    echo -e "-> [$w] ${C_Y}[BỎ QUA] Vừa đánh thức < ${COOLDOWN_SEC}s (chống spam restart)${C_0}"
+    SKIP_REASON["$w"]="Cooldown < ${COOLDOWN_SEC}s"
     continue
   fi
 
-  # 4. Xử lý node đang tắt hoặc đang bị kẹt 0 socket (CHỈ TÁC ĐỘNG 1 LẦN)
-  if [ "$status" != "running" ]; then
-    echo -e "-> [$w] Đang ở trạng thái [${status^^}] -> ${C_Y}Khởi động lại 1 lần (giữ nguyên policy gốc)...${C_0}"
-    if [[ "$w" == earnapp* && "$EARNAPP_LOG_CLEANED" -eq 0 && -d "earnappdata" ]]; then
-      find earnappdata -type f -name "*.log" -exec truncate -s 0 {} + 2>/dev/null || true
-      EARNAPP_LOG_CLEANED=1
+  # Node dang tat hoac bi wedged shim
+  if [[ "$st" != "running" ]] || is_pid_wedged "$pid"; then
+    CANDIDATES+=("$w")
+    if [[ -n "$pt" && -z "${NEED_PROXY_SET[$pt]:-}" ]]; then
+      NEED_PROXY_SET["$pt"]=1; NEED_PROXY_CHK+=("$pt")
     fi
-    docker start "$w" >/dev/null 2>&1 || true
-    echo "$NOW" > "$STATE_DIR/${w}.last"
-    DID_RESTART_MAP["$w"]=1
-    NEED_WAIT=1
-    ACTION_COUNT=$((ACTION_COUNT + 1))
-    if is_heavy_app "$w"; then sleep 5; else sleep 0.6; fi
+    continue
+  fi
+
+  # Kiem tra thoi gian chay (>60s moi xet)
+  started_epoch=$(date -d "${C_START[$w]:-}" +%s 2>/dev/null || echo 0)
+  uptime_sec=$(( NOW - started_epoch ))
+  if (( started_epoch > 0 && uptime_sec < 60 )); then
+    echo -e "-> [$w] Mới chạy ${uptime_sec}s (đang khởi tạo) -> ${C_G}GIỮ NGUYÊN${C_0}"
+    [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
+    continue
+  fi
+
+  # Kiem tra lech NetNS (TUN moi hon App > 5s) hoac TUN mat interface
+  if [[ -n "$pt" ]]; then
+    if [[ -z "${C_ID[$pt]:-}" ]]; then
+      echo -e "-> [$w] ${C_R}[BỎ QUA] Thiếu Tunnel cha $pt${C_0}"
+      SKIP_REASON["$w"]="Thiếu Tunnel cha $pt"
+      continue
+    fi
+    if ! tun_has_interface "$pt"; then
+      CANDIDATES+=("$w")
+      [[ -z "${NEED_PROXY_SET[$pt]:-}" ]] && { NEED_PROXY_SET["$pt"]=1; NEED_PROXY_CHK+=("$pt"); }
+      continue
+    fi
+    t_ep=$(date -d "${C_START[$pt]:-}" +%s 2>/dev/null || echo 0)
+    if (( t_ep > 0 && started_epoch > 0 && t_ep > started_epoch + 5 )); then
+      CANDIDATES+=("$w")
+      [[ -z "${NEED_PROXY_SET[$pt]:-}" ]] && { NEED_PROXY_SET["$pt"]=1; NEED_PROXY_CHK+=("$pt"); }
+      continue
+    fi
+  fi
+
+  if is_udp_app "$w"; then
+    [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
+    echo -e "-> [$w] App UDP đang chạy + tun0 khỏe -> ${C_G}GIỮ NGUYÊN${C_0}"
+    continue
+  fi
+
+  conns=$(count_worker_estab "$w" "$pid" "$pt")
+  if (( conns > 0 )); then
+    rm -f "$STATE_DIR/${w}.last" 2>/dev/null || true
+    [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
+    echo -e "-> [$w] Đang có [${C_G}${conns}${C_0}] kết nối sống -> ${C_G}Cắn data tốt (GIỮ NGUYÊN)${C_0}"
   else
-    # Tránh restart nhầm container mới khởi tạo chưa kịp bắt tay mạng
-    started_epoch=$(date -d "$started_at" +%s 2>/dev/null || echo 0)
-    uptime_sec=$(( NOW - started_epoch ))
-    if [ "$started_epoch" -gt 0 ] && [ "$uptime_sec" -lt 60 ]; then
-      echo -e "-> [$w] Mới chạy ${uptime_sec}s (đang khởi tạo) -> ${C_G}GIỮ NGUYÊN${C_0}"
+    FIRST_PASS_ZERO+=("$w")
+  fi
+done
+
+# Pass 2 (sau 4s) cho nhung node nghi van 0 socket
+if (( ${#FIRST_PASS_ZERO[@]} > 0 )); then
+  sleep 4
+  for w in "${FIRST_PASS_ZERO[@]}"; do
+    pt="${WORKER_PARENT_TUN[$w]:-}"
+    conns=$(count_worker_estab "$w" "${C_PID[$w]}" "$pt")
+    if (( conns > 0 )); then
+      rm -f "$STATE_DIR/${w}.last" 2>/dev/null || true
+      [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
+      echo -e "-> [$w] Đang có [${C_G}${conns}${C_0}] kết nối sống -> ${C_G}Cắn data tốt (GIỮ NGUYÊN)${C_0}"
+    else
+      CANDIDATES+=("$w")
+      if [[ -n "$pt" && -z "${NEED_PROXY_SET[$pt]:-}" ]]; then
+        NEED_PROXY_SET["$pt"]=1; NEED_PROXY_CHK+=("$pt")
+      fi
+    fi
+  done
+fi
+
+# Kiem tra Proxy goc cho cac TUN co node nghi van
+if (( ${#NEED_PROXY_CHK[@]} > 0 )); then
+  cur_tun=""; saw_pf=0; p_raw=""; s5_a=""; s5_p=""; s5_u=""; s5_pw=""
+  flush_proxy_rec() {
+    local tn="$1" pr="$2" sa="$3" sp="$4" su="$5" spw="$6"
+    [[ -z "$tn" ]] && return
+    if [[ -z "$pr" && -n "$sa" && -n "$sp" ]]; then
+      if [[ -n "$su" && -n "$spw" ]]; then pr="socks5://${su}:${spw}@${sa}:${sp}"; else pr="socks5://${sa}:${sp}"; fi
+    fi
+    if [[ "${C_IMG[$tn]:-}" == xjasonlyu/tun2socks* && "${C_ST[$tn]:-}" == "running" ]]; then
+      local ep
+      ep=$(timeout 5 docker exec "$tn" sh -c "grep -m1 -- '--proxy ' entrypoint.sh 2>/dev/null | sed 's/.*--proxy[[:space:]]*//;s/[[:space:]\\\\]*$//'" 2>/dev/null || true)
+      [[ -n "$ep" ]] && pr="$ep"
+    fi
+    TUN_PROXY_RAW["$tn"]="$pr"
+  }
+
+  while IFS= read -r line; do
+    if [[ "$line" == ===TUN===:* ]]; then
+      flush_proxy_rec "$cur_tun" "$p_raw" "$s5_a" "$s5_p" "$s5_u" "$s5_pw"
+      cur_tun="${line#===TUN===:}"; cur_tun="${cur_tun#/}"
+      saw_pf=0; p_raw=""; s5_a=""; s5_p=""; s5_u=""; s5_pw=""
+    elif [[ "$line" == ARG:* ]]; then
+      v="${line#ARG:}"
+      if (( saw_pf == 1 )); then p_raw="$v"; saw_pf=0
+      elif [[ "$v" == "--proxy" ]]; then saw_pf=1
+      elif [[ "$v" == --proxy=* ]]; then p_raw="${v#--proxy=}"; fi
+    elif [[ "$line" == ENV:* ]]; then
+      v="${line#ENV:}"
+      case "$v" in
+        PROXY=*)           p_raw="${v#PROXY=}" ;;
+        SOCKS5_ADDR=*)     s5_a="${v#SOCKS5_ADDR=}" ;;
+        SOCKS5_PORT=*)     s5_p="${v#SOCKS5_PORT=}" ;;
+        SOCKS5_USERNAME=*) s5_u="${v#SOCKS5_USERNAME=}" ;;
+        SOCKS5_PASSWORD=*) s5_pw="${v#SOCKS5_PASSWORD=}" ;;
+      esac
+    fi
+  done < <(printf '%s\n' "${NEED_PROXY_CHK[@]}" | xargs -r -n 20 timeout 15 docker inspect --type container --format '===TUN===:{{.Name}}
+{{range .Args}}ARG:{{.}}
+{{end}}{{range .Config.Env}}ENV:{{.}}
+{{end}}' 2>/dev/null || true)
+  flush_proxy_rec "$cur_tun" "$p_raw" "$s5_a" "$s5_p" "$s5_u" "$s5_pw"
+
+  for tn in "${NEED_PROXY_CHK[@]}"; do
+    pr="${TUN_PROXY_RAW[$tn]:-}"
+    [[ -z "$pr" || -n "${PROXY_STATUS[$pr]+_}" ]] && continue
+    hp="${pr#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"
+    p="${hp##*:}"; h="${hp%:*}"; h="${h#[}"; h="${h%]}"
+
+    if [[ "$pr" == *"@"* ]] && command -v curl >/dev/null 2>&1; then
+      pr_test="$pr"
+      [[ "$pr_test" == socks5://* ]] && pr_test="socks5h://${pr_test#socks5://}"
+      http_code=$(curl -4 -s -o /dev/null -w "%{http_code}" --connect-timeout 4 -m 6 --proxy "$pr_test" "http://cp.cloudflare.com/generate_204" 2>/dev/null)
+      rc=$?
+      if (( rc != 0 )) || ! [[ "$http_code" =~ ^(200|204|301|302)$ ]]; then
+        if (( rc != 97 )) && [[ "$http_code" != "407" ]]; then
+          http_code=$(curl -4 -s -o /dev/null -w "%{http_code}" --connect-timeout 4 -m 6 --proxy "$pr_test" "http://connectivitycheck.gstatic.com/generate_204" 2>/dev/null)
+          rc=$?
+        fi
+      fi
+      if (( rc == 0 )) && [[ "$http_code" =~ ^(200|204|301|302)$ ]]; then
+        PROXY_STATUS["$pr"]="1"; PROXY_REASON["$pr"]="OK"
+      else
+        PROXY_STATUS["$pr"]="0"
+        case "$rc" in
+          97) PROXY_REASON["$pr"]="Proxy từ chối Auth/Hết Data (rc=97)" ;;
+          56) PROXY_REASON["$pr"]="Proxy lỗi HTTP/407 (rc=56)" ;;
+          28)
+            if [[ -n "$h" && "$p" =~ ^[0-9]+$ ]] && timeout 2 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
+              PROXY_REASON["$pr"]="Port MỞ nhưng Proxy treo/timeout ($h:$p)"
+            else
+              PROXY_REASON["$pr"]="Proxy Timeout / Port ĐÓNG ($h:$p)"
+            fi ;;
+          7)  PROXY_REASON["$pr"]="Proxy từ chối kết nối ($h:$p)" ;;
+          *)  [[ "$http_code" == "407" ]] && PROXY_REASON["$pr"]="Sai Auth/Hết hạn (HTTP 407)" || PROXY_REASON["$pr"]="Proxy lỗi (rc=${rc}, http=${http_code})" ;;
+        esac
+      fi
+    else
+      # IP-Auth: chi kiem tra mo port TCP, Zero-External-Probe
+      if [[ -n "$h" && "$p" =~ ^[0-9]+$ ]] && timeout 2 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
+        PROXY_STATUS["$pr"]="1"; PROXY_REASON["$pr"]="PORT_OPEN"
+      else
+        PROXY_STATUS["$pr"]="0"; PROXY_REASON["$pr"]="Port Proxy ĐÓNG/Timeout ($h:$p)"
+      fi
+    fi
+  done
+fi
+
+# Lap ke hoach hanh dong: TUN truoc -> APP sau
+TUNS_TO_FIX=(); APPS_AFTER_TUN=(); APPS_ONLY=()
+declare -A TUN_FIX_SET APP_FIX_SET
+NEED_WAIT=0
+ACTION_COUNT=0
+EARNAPP_LOG_CLEANED=0
+
+for w in "${CANDIDATES[@]}"; do
+  pt="${WORKER_PARENT_TUN[$w]:-}"
+  if [[ -n "$pt" ]]; then
+    pr="${TUN_PROXY_RAW[$pt]:-}"
+    if [[ -n "$pr" && "${PROXY_STATUS[$pr]:-1}" == "0" ]]; then
+      echo -e "-> [$w] ${C_R}[BỎ QUA] ${PROXY_REASON[$pr]} — không restart vô ích${C_0}"
+      SKIP_REASON["$w"]="${PROXY_REASON[$pr]}"
       continue
     fi
 
-    conns=$(count_container_estab "$w" "$pid")
-    if [ "$conns" -eq 0 ]; then
-      # Kiểm tra lại sau 4s tránh bắt nhầm nhịp reconnect bình thường
-      sleep 4
-      conns=$(count_container_estab "$w" "$pid")
-    fi
-
-    if [ "$conns" -eq 0 ]; then
-      echo -e "-> [$w] Kẹt socket [0 kết nối riêng] -> ${C_Y}Đánh thức 1 lần (Restart)...${C_0}"
-      if [[ "$w" == earnapp* && "$EARNAPP_LOG_CLEANED" -eq 0 && -d "earnappdata" ]]; then
-        find earnappdata -type f -name "*.log" -exec truncate -s 0 {} + 2>/dev/null || true
-        EARNAPP_LOG_CLEANED=1
+    if ! tun_has_interface "$pt" || { [[ -z "${TUN_HAS_HEALTHY[$pt]:-}" ]] && [[ -z "${TUN_HAS_SENSITIVE[$pt]:-}" ]]; }; then
+      if [[ -z "${TUN_FIX_SET[$pt]:-}" ]]; then
+        TUN_FIX_SET["$pt"]=1
+        TUNS_TO_FIX+=("$pt")
       fi
-      docker restart "$w" >/dev/null 2>&1 || true
-      echo "$NOW" > "$STATE_DIR/${w}.last"
-      DID_RESTART_MAP["$w"]=1
-      NEED_WAIT=1
-      ACTION_COUNT=$((ACTION_COUNT + 1))
-      if is_heavy_app "$w"; then sleep 5; else sleep 0.6; fi
+      if [[ -z "${APP_FIX_SET[$w]:-}" ]]; then
+        APP_FIX_SET["$w"]=1
+        APPS_AFTER_TUN+=("$w")
+      fi
     else
-      rm -f "$STATE_DIR/${w}.last" 2>/dev/null || true
-      echo -e "-> [$w] Đang có [${C_G}${conns}${C_0}] kết nối sống -> ${C_G}Cắn data tốt (GIỮ NGUYÊN)${C_0}"
+      if [[ -z "${APP_FIX_SET[$w]:-}" ]]; then
+        APP_FIX_SET["$w"]=1
+        APPS_ONLY+=("$w")
+      fi
+    fi
+  else
+    if [[ -z "${APP_FIX_SET[$w]:-}" ]]; then
+      APP_FIX_SET["$w"]=1
+      APPS_ONLY+=("$w")
     fi
   fi
+done
+
+if (( ${#TUNS_TO_FIX[@]} > 0 )); then
+  for t in "${TUNS_TO_FIX[@]}"; do
+    if [[ "${C_ST[$t]:-}" != "running" ]] || is_pid_wedged "${C_PID[$t]:-0}"; then
+      echo -e "-> Tunnel $t bị [${C_ST[$t]:-?} / kẹt] -> ${C_Y}Khởi động lại Tunnel...${C_0}"
+      smart_restart_one "start" "$t"
+    else
+      echo -e "-> Tunnel $t kẹt DNS / mất tun0 -> ${C_Y}Restart lại Tunnel...${C_0}"
+      smart_restart_one "restart" "$t"
+    fi
+    sleep 0.5
+  done
+  sleep 3
+fi
+
+for w in "${APPS_AFTER_TUN[@]}" "${APPS_ONLY[@]}"; do
+  if [[ "$w" == earnapp* && "$EARNAPP_LOG_CLEANED" -eq 0 && -d "earnappdata" ]]; then
+    find earnappdata -type f -name "*.log" -exec truncate -s 0 {} + 2>/dev/null || true
+    EARNAPP_LOG_CLEANED=1
+  fi
+  if [[ "${C_ST[$w]:-}" != "running" ]]; then
+    echo -e "-> [$w] Đang [${C_ST[$w]^^}] -> ${C_Y}Khởi động lại 1 lần...${C_0}"
+    smart_restart_one "start" "$w"
+  else
+    echo -e "-> [$w] Kẹt socket [0 ESTAB] -> ${C_Y}Đánh thức đồng bộ 1 lần...${C_0}"
+    smart_restart_one "restart" "$w"
+  fi
+  echo "$NOW" > "$STATE_DIR/${w}.last"
+  DID_RESTART_MAP["$w"]=1
+  NEED_WAIT=1
+  ACTION_COUNT=$((ACTION_COUNT + 1))
+  if is_heavy_app "$w"; then sleep 5; else sleep 0.5; fi
 done
 
 echo -e "\n${C_B}======================================================================${C_0}"
@@ -298,10 +584,15 @@ echo -e "\n${C_B}===============================================================
 echo -e "${C_B}>>> [GIAI ĐOẠN 3/3] NGHIỆM THU KẾT QUẢ CUỐI CÙNG QUA KERNEL SOCKET <<<${C_0}"
 echo -e "${C_B}======================================================================${C_0}"
 
-SUCCESS=0
-ACTIVE_TOTAL=0
-SKIP_COUNT=0
+# Refresh trang thai & PID sau khi cho 20s bang 1 lenh inspect
+while IFS='|' read -r cid cname cimg cst cpid cstart cnet crpol; do
+  [[ -z "$cid" ]] && continue
+  cname="${cname#/}"
+  C_ST["$cname"]="$cst"; C_PID["$cname"]="${cpid:-0}"
+done < <(printf '%s\n' "${WORKERS[@]}" "${TUNS_TO_FIX[@]}" | sort -u | xargs -r -n 50 timeout 15 docker inspect --type container \
+  --format '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{.State.Pid}}|{{.State.StartedAt}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || true)
 
+SUCCESS=0; ACTIVE_TOTAL=0; SKIP_COUNT=0
 for w in "${WORKERS[@]}"; do
   if [ -n "${SKIP_REASON[$w]:-}" ]; then
     SKIP_COUNT=$((SKIP_COUNT + 1))
@@ -310,22 +601,36 @@ for w in "${WORKERS[@]}"; do
   fi
 
   ACTIVE_TOTAL=$((ACTIVE_TOTAL + 1))
-  status=$(docker inspect -f '{{.State.Status}}' "$w" 2>/dev/null || echo "unknown")
-  pid=$(docker inspect -f '{{.State.Pid}}' "$w" 2>/dev/null || echo 0)
+  status="${C_ST[$w]:-unknown}"
+  pid="${C_PID[$w]:-0}"
+  pt="${WORKER_PARENT_TUN[$w]:-}"
   conns=0
-  if [ "$status" = "running" ] && [ "$pid" -gt 0 ]; then
-    conns=$(count_container_estab "$w" "$pid")
+  if [[ "$status" == "running" && "$pid" -gt 0 ]] && ! is_pid_wedged "$pid"; then
+    if is_udp_app "$w"; then
+      if [[ -z "$pt" ]] || tun_has_interface "$pt"; then conns=1; fi
+    else
+      conns=$(count_worker_estab "$w" "$pid" "$pt")
+    fi
   fi
 
-  if [ "$conns" -gt 0 ]; then
+  if (( conns > 0 )); then
     rm -f "$STATE_DIR/${w}.last" 2>/dev/null || true
     echo -e "-> Node $w: Có [${C_G}${conns}${C_0}] kết nối sống -> ${C_G}[HOẠT ĐỘNG ỔN ĐỊNH]${C_0}"
     SUCCESS=$((SUCCESS + 1))
   else
+    extra_diag=""
+    if [[ -n "$pt" && -n "${TUN_PROXY_RAW[$pt]:-}" && "${TUN_PROXY_RAW[$pt]}" == *"@"* && "${C_PID[$pt]:-0}" -gt 0 ]]; then
+      t_code=$(timeout 5 nsenter -t "${C_PID[$pt]}" -n curl -4 -s -o /dev/null -w "%{http_code}" -m 4 "http://cp.cloudflare.com/generate_204" 2>/dev/null || echo "000")
+      if [[ "$t_code" =~ ^(200|204)$ ]]; then
+        extra_diag=" — tun0 ra mạng OK (HTTP=$t_code), lỗi do Token/Server App"
+      else
+        extra_diag=" — tun0 kẹt DNS/mạng (HTTP=$t_code), thử đặt USE_DNS_OVER_HTTPS=false"
+      fi
+    fi
     if [ -n "${DID_RESTART_MAP[$w]:-}" ]; then
-      echo -e "-> Node $w: Vẫn [0] kết nối sau khi đánh thức -> ${C_R}[CHƯA THÔNG] (Dừng tại đây, không restart lần 2 — hãy kiểm tra Proxy)${C_0}"
+      echo -e "-> Node $w: Vẫn [0] kết nối sau khi đánh thức -> ${C_R}[CHƯA THÔNG]${C_0}${extra_diag}"
     else
-      echo -e "-> Node $w: Có [${C_R}0${C_0}] kết nối -> ${C_R}[CHƯA THÔNG] (Kiểm tra lại IP/Port Proxy)${C_0}"
+      echo -e "-> Node $w: Có [${C_R}0${C_0}] kết nối -> ${C_R}[CHƯA THÔNG]${C_0}${extra_diag}"
     fi
   fi
 done
