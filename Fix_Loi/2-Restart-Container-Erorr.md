@@ -166,10 +166,10 @@ if (( d_age > 0 && c_age > 0 )); then
   fi
 fi
 
-# 1.6 Cai dat engine SMARTHEAL V6 (Auto-Orphan-Shim + Missing Folder Audit + --restore-missing + Trust-Safe)
-cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V6'
+# 1.6 Cai dat engine SMARTHEAL V7 (Orphan Shim + Stale-IP SYN_SENT Recovery + Missing Folder Restore)
+cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V7'
 #!/usr/bin/env bash
-# II_SMARTHEAL_V6 - Unattended Cron 1h + Orphan Shim Clean + Missing Folder Audit & Restore + Trust-Safe
+# II_SMARTHEAL_V7 - Unattended Cron 1h + Stale-IP SYN_SENT Recovery + Orphan Shim Clean + Missing Folder Audit/Restore
 set -o pipefail
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
@@ -184,7 +184,7 @@ for arg in "$@"; do
     -y|--yes)          AUTO_YES=1 ;;
     -h|--help)
       echo "Cach dung: sudo ii-smart-heal [--restore-missing] [-y] [--cron]"
-      echo "  (mac dinh)         Quet toan VPS, kiem tra proxy & cuu TUN/App treo (an toan 100%)"
+      echo "  (mac dinh)         Quet toan VPS, check proxy, cuu TUN treo DNS & ket SYN_SENT (om IP cu)"
       echo "  --restore-missing  Khoi phuc folder bi xoa nham tu container dang chay (0% gian doan)"
       echo "  -y, --yes          Tu dong xac nhan khi dung --restore-missing"
       exit 0 ;;
@@ -219,10 +219,9 @@ if ! flock -n 9; then
   exit 0
 fi
 
-say "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY SONG SONG & CUU TUN] ================${C_0}"
+say "\n${C_C}================ [PHAN 2: QUET KERNEL + CHECK PROXY & CUU TUN TREO / OM IP CU] ================${C_0}"
 say "  [1/4] Dang doc danh sach folder, process.pid & don shim mo coi..."
 
-# Don containerd-shim moby mo coi co tuoi >= 300s (an toan tuyet doi, khong dung container moi tao)
 _cids_f=$(mktemp)
 if timeout 15 docker ps -aq --no-trunc 2>/dev/null > "$_cids_f" && [ -s "$_cids_f" ]; then
   mapfile -t _oshims < <(ps -eo pid=,etimes=,args= 2>/dev/null | awk '$2+0 >= 300 && /containerd-shim/ && /-namespace moby/ && $0 !~ /awk/ {print $1 "|" $0}' | while IFS='|' read -r _sp _sc; do
@@ -239,7 +238,6 @@ rm -f "$_cids_f"
 declare -A KNOWN_DIR=() BUSY_DIRS=()
 while IFS= read -r cfile; do
   d=$(dirname "$cfile")
-  # Kiem tra xem internetIncome.sh co dang thao tac trong thu muc nay khong
   if [ -f "$d/process.pid" ]; then
     ii_pid=$(cat "$d/process.pid" 2>/dev/null || true)
     if [[ "$ii_pid" =~ ^[0-9]+$ ]] && kill -0 "$ii_pid" 2>/dev/null; then
@@ -376,16 +374,26 @@ tun_has_interface() {
   awk '/tun[0-9]*:|tap[0-9]*:|wg[0-9]*:/{f=1} END{exit (f?0:1)}' "/proc/${tpid}/net/dev" 2>/dev/null
 }
 
-count_netns_estab() {
-  local pid="${1:-0}" files=()
-  (( pid > 0 )) || { echo 0; return; }
-  [ -r "/proc/${pid}/net/tcp" ] && files+=("/proc/${pid}/net/tcp")
-  [ -r "/proc/${pid}/net/tcp6" ] && files+=("/proc/${pid}/net/tcp6")
-  (( ${#files[@]} == 0 )) && { echo 0; return; }
-  awk 'FNR>1 && $4=="01" && $3 !~ /^(0100007F|00000000000000000000000001000000|0000000000000000FFFF00000100007F):/ {c++} END{print c+0}' "${files[@]}" 2>/dev/null || echo 0
+read_netns_bytes() {
+  local pid="${1:-0}"
+  (( pid > 0 )) && [ -r "/proc/${pid}/net/dev" ] || { echo 0; return; }
+  awk -F: '
+    /^[[:space:]]*(tun|tap|wg)[0-9]*:/ { split($2, a, /[[:space:]]+/); off=(a[1]==""?1:0); rx+=a[1+off]; tx+=a[9+off]; f=1 }
+    /^[[:space:]]*eth0:/               { split($2, a, /[[:space:]]+/); off=(a[1]==""?1:0); erx+=a[1+off]; etx+=a[9+off] }
+    END { if(f) printf "%.0f\n", rx+tx; else printf "%.0f\n", erx+etx }
+  ' "/proc/${pid}/net/dev" 2>/dev/null || echo 0
 }
 
-# Phat hien container InternetIncome bi mat thu muc (Ngoai luong)
+# Tra ve "<ESTAB> <SYN_SENT>" trong 1 luot doc /proc
+count_netns_states() {
+  local pid="${1:-0}" files=()
+  (( pid > 0 )) || { echo "0 0"; return; }
+  [ -r "/proc/${pid}/net/tcp" ] && files+=("/proc/${pid}/net/tcp")
+  [ -r "/proc/${pid}/net/tcp6" ] && files+=("/proc/${pid}/net/tcp6")
+  (( ${#files[@]} == 0 )) && { echo "0 0"; return; }
+  awk 'FNR>1 && $3 !~ /^(0100007F|00000000000000000000000001000000|0000000000000000FFFF00000100007F):/ { if($4=="01") e++; else if($4=="02") s++ } END{ printf "%d %d\n", e+0, s+0 }' "${files[@]}" 2>/dev/null || echo "0 0"
+}
+
 declare -A MISS_PREF_DIR=() MISS_PREF_CNT=() MISS_PREF_RUN=() MISS_PREF_ESTAB=()
 APP_NAMES=(); SKIP_UNRELATED=0; SKIP_BUSY_FOLDER=0
 
@@ -397,7 +405,6 @@ for a in "${ALL_NON_TUN[@]}"; do
     elif [[ -n "${TUN_BY_ID[$p]:-}" ]]; then matched_tun="${TUN_BY_ID[$p]}"; fi
   fi
 
-  # Bo qua an toan neu thu muc dang co internetIncome.sh chay
   adir="${KNOWN_DIR[$a]:-${KNOWN_DIR[$matched_tun]:-}}"
   if [[ -n "$adir" && -n "${BUSY_DIRS[$adir]:-}" ]]; then
     SKIP_BUSY_FOLDER=$((SKIP_BUSY_FOLDER + 1))
@@ -420,15 +427,13 @@ for a in "${ALL_NON_TUN[@]}"; do
       [[ -n "${C_MDIR[$a]:-}" && -z "${MISS_PREF_DIR[$_pref]:-}" ]] && MISS_PREF_DIR["$_pref"]="${C_MDIR[$a]}"
       if [[ "${C_ST[$a]:-}" == "running" ]]; then
         MISS_PREF_RUN["$_pref"]=$(( ${MISS_PREF_RUN[$_pref]:-0} + 1 ))
-        if (( $(count_netns_estab "${C_PID[$a]:-0}") > 0 )); then
-          MISS_PREF_ESTAB["$_pref"]=$(( ${MISS_PREF_ESTAB[$_pref]:-0} + 1 ))
-        fi
+        read -r _me _ms < <(count_netns_states "${C_PID[$a]:-0}")
+        (( _me > 0 )) && MISS_PREF_ESTAB["$_pref"]=$(( ${MISS_PREF_ESTAB[$_pref]:-0} + 1 ))
       fi
     fi
   fi
 done
 
-# Quet them các TUN mo coi khong con app hoac thieu folder
 if (( ${#KNOWN_DIR[@]} > 0 )); then
   for cname in "${!C_ST[@]}"; do
     [[ "$cname" =~ ^(tun|hev|socks5)([a-f0-9]{32})([0-9]+)$ ]] || continue
@@ -439,7 +444,6 @@ if (( ${#KNOWN_DIR[@]} > 0 )); then
   done
 fi
 
-# Che do --restore-missing: Khoi phuc toan ven folder bi xoa nham (0% gian doan container)
 if (( RESTORE_MISSING == 1 )); then
   RESTORE_PREFS=()
   for _p in "${!MISS_PREF_CNT[@]}"; do
@@ -464,9 +468,7 @@ if (( RESTORE_MISSING == 1 )); then
   for _cand in "${KNOWN_DIR[@]}"; do
     [ -f "$_cand/internetIncome.sh" ] && { SAMPLE_II="$_cand/internetIncome.sh"; break; }
   done
-  if [ -z "$SAMPLE_II" ]; then
-    SAMPLE_II=$(find /home /root /opt -maxdepth 4 -name "internetIncome.sh" -type f 2>/dev/null | head -n1 || true)
-  fi
+  [ -z "$SAMPLE_II" ] && SAMPLE_II=$(find /home /root /opt -maxdepth 4 -name "internetIncome.sh" -type f 2>/dev/null | head -n1 || true)
 
   PREF_LIST_F=$(mktemp)
   printf '%s\n' "${RESTORE_PREFS[@]}" > "$PREF_LIST_F"
@@ -555,8 +557,9 @@ for pref in prefixes:
     if need_resolv:
         with open(os.path.join(base_dir, "resolv.conf"), "w") as f:
             f.write("nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 1.1.1.1\nnameserver 1.0.0.1\n")
+    use_emb_dns = "false" if need_resolv else "true"
     with open(os.path.join(base_dir, "properties.conf"), "w") as f:
-        f.write(f"DEVICE_NAME='{dev_base}'\nTRAFFMONETIZER_TOKEN={token}\nAUTO_UPDATE_CONTAINERS=false\nUSE_DIRECT_CONNECTION=false\nUSE_PROXIES=true\nUSE_VPNS=false\nUSE_MULTI_IP=false\nUSE_SOCKS5_DNS=false\nUSE_DNS_OVER_HTTPS={use_doh}\nUSE_DNSCRYPT=false\nUSE_DNS_CACHE=true\nUSE_DOCKER_EMBEDDED_DNS=false\nUSE_TUN2PROXY={use_tun2proxy}\nUSE_CUSTOM_NETWORK=false\nENABLE_LOGS=false\nUSE_DOCKER_INIT=false\nDELAY_BETWEEN_CONTAINER=1\nVALIDATE_PROXIES=true\n")
+        f.write(f"DEVICE_NAME='{dev_base}'\nTRAFFMONETIZER_TOKEN={token}\nAUTO_UPDATE_CONTAINERS=false\nUSE_DIRECT_CONNECTION=false\nUSE_PROXIES=true\nUSE_VPNS=false\nUSE_MULTI_IP=false\nUSE_SOCKS5_DNS=false\nUSE_DNS_OVER_HTTPS={use_doh}\nUSE_DNSCRYPT=false\nUSE_DNS_CACHE=true\nUSE_DOCKER_EMBEDDED_DNS={use_emb_dns}\nUSE_TUN2PROXY={use_tun2proxy}\nUSE_CUSTOM_NETWORK=false\nENABLE_LOGS=false\nUSE_DOCKER_INIT=false\nDELAY_BETWEEN_CONTAINER=1\nVALIDATE_PROXIES=true\n")
     if sample_ii and os.path.isfile(sample_ii):
         dst_ii = os.path.join(base_dir, "internetIncome.sh")
         shutil.copy2(sample_ii, dst_ii)
@@ -580,26 +583,25 @@ fi
 
 say "  [2/4] Da nap ${#ALL_CIDS[@]} containers (${#TUN_NAMES[@]} TUN | ${#APP_NAMES[@]} App). Dang quet kernel socket..."
 
-count_app_estab() {
-  local cname="$1" pid="$2" pt="${3:-}"
-  local ns_cnt
-  ns_cnt=$(count_netns_estab "$pid")
-  if (( ns_cnt == 0 )) || [[ -z "$pt" ]] || (( ${TUN_APP_CNT[$pt]:-1} <= 1 )); then
-    echo "$ns_cnt"
+count_app_states() {
+  local cname="$1" pid="$2" pt="${3:-}" ns_est ns_syn
+  read -r ns_est ns_syn < <(count_netns_states "$pid")
+  if (( ns_est == 0 )) || [[ -z "$pt" ]] || (( ${TUN_APP_CNT[$pt]:-1} <= 1 )); then
+    echo "$ns_est $ns_syn"
     return
   fi
   if ! command -v ss >/dev/null 2>&1 || ! command -v nsenter >/dev/null 2>&1; then
-    echo "$ns_cnt"; return
+    echo "$ns_est $ns_syn"; return
   fi
   local c_pids pid_group ss_out cnt
   c_pids=$(timeout 5 docker top "$cname" -eo pid 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)
-  [ -z "$c_pids" ] && { echo "$ns_cnt"; return; }
+  [ -z "$c_pids" ] && { echo "$ns_est $ns_syn"; return; }
   pid_group=$(printf '%s\n' "$c_pids" | paste -sd'|' -)
   ss_out=$(timeout 5 nsenter -t "$pid" -n ss -tunap 2>/dev/null | awk '$2 == "ESTAB"' || true)
-  [ -z "$ss_out" ] && { echo 0; return; }
+  [ -z "$ss_out" ] && { echo "0 $ns_syn"; return; }
   cnt=$(printf '%s\n' "$ss_out" | grep -cE "pid=(${pid_group})([^0-9]|$)" || true)
   cnt=${cnt//[^0-9]/}
-  echo "${cnt:-0}"
+  echo "${cnt:-0} $ns_syn"
 }
 
 get_epoch() {
@@ -610,9 +612,9 @@ get_epoch() {
   echo "$ep"
 }
 
-HEALTHY_BEFORE=0; SKIP_GUARD=0; SKIP_NEW=0; SKIP_COOLDOWN=0; DESYNC_COUNT=0
-FIRST_PASS_ZERO=(); CANDIDATE_APPS=(); TRUST_ALERTS=()
-declare -A HEALTHY_BEFORE_SET=() TUN_HAS_HEALTHY=() TUN_HAS_SENSITIVE_RUNNING=() NEED_TUN_INSPECT=()
+HEALTHY_BEFORE=0; SKIP_GUARD=0; SKIP_NEW=0; SKIP_COOLDOWN=0; DESYNC_COUNT=0; STALE_SYN_COUNT=0
+FIRST_PASS_SUSPECT=(); CANDIDATE_APPS=(); TRUST_ALERTS=()
+declare -A HEALTHY_BEFORE_SET=() TUN_HAS_HEALTHY=() TUN_HAS_SENSITIVE_RUNNING=() NEED_TUN_INSPECT=() SUSPECT_B1=() STALE_SYN_SET=()
 
 for a in "${APP_NAMES[@]}"; do
   st="${C_ST[$a]:-}"; pid="${C_PID[$a]:-0}"; img="${C_IMG[$a]:-}"; rpol="${C_RPOL[$a]:-}"
@@ -624,14 +626,16 @@ for a in "${APP_NAMES[@]}"; do
         TRUST_ALERTS+=("${KNOWN_DIR[$a]:-?} | $a (dang ${st} - giu Trust, kiem tra tay)")
       elif [[ -n "$parent_tun" ]]; then
         TUN_HAS_SENSITIVE_RUNNING["$parent_tun"]=1
-        if (( ${C_PID[$parent_tun]:-0} > 0 )) && (( $(count_netns_estab "${C_PID[$parent_tun]}") > 0 )); then
+        read -r _pe _ps < <(count_netns_states "${C_PID[$parent_tun]:-0}")
+        if (( _pe > 0 )); then
           TUN_HAS_HEALTHY["$parent_tun"]=1
         elif ! [[ "${a,,}" =~ ^(myst|urnetwork) ]] && ! tun_has_interface "$parent_tun"; then
           TRUST_ALERTS+=("${KNOWN_DIR[$a]:-?} | $a (running nhung $parent_tun mat tun0)")
         fi
       fi
-    elif [[ "$st" == "running" && -n "$parent_tun" && "${C_PID[$parent_tun]:-0}" -gt 0 ]] && (( $(count_netns_estab "${C_PID[$parent_tun]}") > 0 )); then
-      TUN_HAS_HEALTHY["$parent_tun"]=1
+    elif [[ "$st" == "running" && -n "$parent_tun" ]]; then
+      read -r _pe _ps < <(count_netns_states "${C_PID[$parent_tun]:-0}")
+      (( _pe > 0 )) && TUN_HAS_HEALTHY["$parent_tun"]=1
     fi
     SKIP_GUARD=$((SKIP_GUARD + 1)); continue
   fi
@@ -654,27 +658,51 @@ for a in "${APP_NAMES[@]}"; do
   if [[ -n "$parent_tun" ]]; then tun_has_interface "$parent_tun" || tun_ok=0; fi
 
   if [[ "$st" == "running" && "$pid" -gt 0 && "$tun_ok" -eq 1 ]] && ! is_pid_wedged "$pid"; then
-    if [[ "${a,,}" =~ ^(myst|urnetwork) ]] || (( $(count_app_estab "$a" "$pid" "$parent_tun") > 0 )); then
+    if [[ "${a,,}" =~ ^(myst|urnetwork) ]]; then
       HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
       [[ -n "$parent_tun" ]] && TUN_HAS_HEALTHY["$parent_tun"]=1
       continue
     fi
-    FIRST_PASS_ZERO+=("$a")
+    read -r est_cnt syn_cnt < <(count_app_states "$a" "$pid" "$parent_tun")
+    if (( est_cnt > 0 && syn_cnt < 3 )); then
+      HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
+      [[ -n "$parent_tun" ]] && TUN_HAS_HEALTHY["$parent_tun"]=1
+      continue
+    fi
+    if (( est_cnt > 0 && syn_cnt >= 3 )); then
+      SUSPECT_B1["$a"]=$(read_netns_bytes "$pid")
+    fi
+    FIRST_PASS_SUSPECT+=("$a")
   else
     CANDIDATE_APPS+=("$a")
     [[ -n "$parent_tun" ]] && NEED_TUN_INSPECT["$parent_tun"]=1
   fi
 done
 
-if (( ${#FIRST_PASS_ZERO[@]} > 0 )); then
-  say "  -> Phat hien ${#FIRST_PASS_ZERO[@]} node tam thoi 0 ESTAB, doi 3s xac nhan lai..."
+if (( ${#FIRST_PASS_SUSPECT[@]} > 0 )); then
+  say "  -> Phat hien ${#FIRST_PASS_SUSPECT[@]} node nghi van (0 ESTAB hoac ket >=3 SYN_SENT), doi 3s xac nhan..."
   sleep 3
-  for a in "${FIRST_PASS_ZERO[@]}"; do
+  for a in "${FIRST_PASS_SUSPECT[@]}"; do
     pid="${C_PID[$a]:-0}"; pt="${APP_PARENT_TUN[$a]:-}"
-    if (( pid > 0 )) && ! is_pid_wedged "$pid" && (( $(count_app_estab "$a" "$pid" "$pt") > 0 )); then
-      HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
-      [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
-      continue
+    if (( pid > 0 )) && ! is_pid_wedged "$pid"; then
+      read -r est_cnt syn_cnt < <(count_app_states "$a" "$pid" "$pt")
+      if (( est_cnt > 0 )); then
+        if (( syn_cnt < 3 )); then
+          HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
+          [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
+          continue
+        fi
+        b1="${SUSPECT_B1[$a]:-0}"
+        b2=$(read_netns_bytes "$pid")
+        delta_b=$(( b2 >= b1 ? b2 - b1 : 0 ))
+        if (( delta_b >= 4096 && syn_cnt < 6 )); then
+          HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
+          [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
+          continue
+        fi
+        STALE_SYN_SET["$a"]=1
+        STALE_SYN_COUNT=$((STALE_SYN_COUNT + 1))
+      fi
     fi
     CANDIDATE_APPS+=("$a")
     [[ -n "$pt" ]] && NEED_TUN_INSPECT["$pt"]=1
@@ -823,20 +851,17 @@ for a in "${CANDIDATE_APPS[@]}"; do
       fi
     fi
 
-    # Tuyet doi KHONG restart TUN neu co app nhay cam dang chay chung tren TUN do
     if [[ -n "${TUN_HAS_SENSITIVE_RUNNING[$pt]:-}" ]]; then
-      if tun_has_interface "$pt"; then
-        if [[ -z "${APPS_ONLY_SET[$a]:-}" ]]; then
-          APPS_ONLY_SET["$a"]=1; APPS_ONLY+=("$a"); RECOVERED_TARGETS+=("$a")
-        fi
+      if tun_has_interface "$pt" && [[ -z "${STALE_SYN_SET[$a]:-}" ]]; then
+        [[ -z "${APPS_ONLY_SET[$a]:-}" ]] && { APPS_ONLY_SET["$a"]=1; APPS_ONLY+=("$a"); RECOVERED_TARGETS+=("$a"); }
       else
-        TRUST_ALERTS+=("${KNOWN_DIR[$a]:-?} | $a (mat tun0 nhung $pt dung chung app nhay cam -> giu Trust)")
+        TRUST_ALERTS+=("${KNOWN_DIR[$a]:-?} | $a (mat tun0/ket SYN nhung $pt dung chung app nhay cam -> giu Trust)")
         SKIP_GUARD=$((SKIP_GUARD + 1))
       fi
       continue
     fi
 
-    if ! tun_has_interface "$pt" || [[ -z "${TUN_HAS_HEALTHY[$pt]:-}" ]]; then
+    if ! tun_has_interface "$pt" || [[ -z "${TUN_HAS_HEALTHY[$pt]:-}" ]] || [[ -n "${STALE_SYN_SET[$a]:-}" ]]; then
       if [[ -z "${TUNS_RESTART_SET[$pt]:-}" ]]; then
         TUNS_RESTART_SET["$pt"]=1; TUNS_TO_RESTART+=("$pt")
         for sibling in ${TUN_APPS[$pt]:-}; do
@@ -863,7 +888,7 @@ say "\n${C_C}--- [4/4] TONG HOP PHAN TICH ---${C_0}"
 say " ${C_G}✔ Node dang chay tot (Giu nguyen 100%)          :${C_0} ${HEALTHY_BEFORE}"
 say " ${C_Y}⏸ Bo qua (Trust/Restart=no/<120s/Cooldown/Busy)  :${C_0} $((SKIP_GUARD + SKIP_NEW + SKIP_COOLDOWN + SKIP_BUSY_FOLDER)) (CD=${SKIP_COOLDOWN}, Busy=${SKIP_BUSY_FOLDER}, Ngoai luong=${SKIP_UNRELATED})"
 say " ${C_R}✖ Node Proxy LOI/HET DATA (BO QUA KHONG RESTART):${C_0} ${DEAD_PROXY_COUNT}"
-say " ${C_C}↻ Node Proxy SONG can cuu (TUN treo DNS/Lech)   :${C_0} ${#RECOVERED_TARGETS[@]} App (Lech netns: ${DESYNC_COUNT} | Kem ${#TUNS_TO_RESTART[@]} TUN treo)"
+say " ${C_C}↻ Node Proxy SONG can cuu (Treo DNS/SYN/Lech)   :${C_0} ${#RECOVERED_TARGETS[@]} App (Om IP cu SYN_SENT: ${STALE_SYN_COUNT} | Lech netns: ${DESYNC_COUNT} | Kem ${#TUNS_TO_RESTART[@]} TUN)"
 
 if (( CRON_MODE == 0 )); then
   if (( ${#MISS_PREF_CNT[@]} > 0 )); then
@@ -921,7 +946,7 @@ smart_restart_one() {
 }
 
 if (( ${#TUNS_TO_RESTART[@]} > 0 )); then
-  say "\n${C_Y}[Buoc 1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN treo DNS/mat tun0...${C_0}"
+  say "\n${C_Y}[Buoc 1/3] Dang bat lai ${#TUNS_TO_RESTART[@]} TUN treo DNS / om IP cu...${C_0}"
   idx=0
   for t in "${TUNS_TO_RESTART[@]}"; do
     idx=$((idx + 1))
@@ -1003,8 +1028,20 @@ for r in "${RECOVERED_TARGETS[@]}"; do
       tun_live=0
     fi
   fi
-  if [[ "$rst" == "running" && "$rpid" -gt 0 && "$tun_live" -eq 1 ]] && ! is_pid_wedged "$rpid" && { [[ "${r,,}" =~ ^(myst|urnetwork) ]] || (( $(count_app_estab "$r" "$rpid" "$pt") > 0 )); }; then
-    rec_ok=$((rec_ok + 1))
+  if [[ "$rst" == "running" && "$rpid" -gt 0 && "$tun_live" -eq 1 ]] && ! is_pid_wedged "$rpid"; then
+    if [[ "${r,,}" =~ ^(myst|urnetwork) ]]; then
+      rec_ok=$((rec_ok + 1))
+    else
+      read -r r_est r_syn < <(count_app_states "$r" "$rpid" "$pt")
+      if (( r_est > 0 && r_syn < 4 )); then
+        rec_ok=$((rec_ok + 1))
+      else
+        rec_fail=$((rec_fail + 1))
+        fdir="${KNOWN_DIR[$r]:-${KNOWN_DIR[$pt]:-unknown}}"
+        FAIL_BY_DIR["$fdir"]=$(( ${FAIL_BY_DIR["$fdir"]:-0} + 1 ))
+        (( ${#SAMPLE_FAILS[@]} < 3 )) && [[ -n "$pt" ]] && SAMPLE_FAILS+=("$r|$pt|${V_PID[$pt]:-0}|$fdir")
+      fi
+    fi
   else
     rec_fail=$((rec_fail + 1))
     fdir="${KNOWN_DIR[$r]:-${KNOWN_DIR[$pt]:-unknown}}"
@@ -1014,16 +1051,16 @@ for r in "${RECOVERED_TARGETS[@]}"; do
 done
 
 if (( CRON_MODE == 1 )); then
-  echo "[$(date '+%F %T')] [SMARTHEAL] TUN_restarted=${#TUNS_TO_RESTART[@]} | Recovered=${rec_ok}/${#RECOVERED_TARGETS[@]} | Failed=${rec_fail} | DeadProxy=${DEAD_PROXY_COUNT} | MissingFolders=${#MISS_PREF_CNT[@]} | CollateralErr=${collateral_err}"
+  echo "[$(date '+%F %T')] [SMARTHEAL] TUN_restarted=${#TUNS_TO_RESTART[@]} | StaleSYN=${STALE_SYN_COUNT} | Recovered=${rec_ok}/${#RECOVERED_TARGETS[@]} | Failed=${rec_fail} | DeadProxy=${DEAD_PROXY_COUNT} | MissingFolders=${#MISS_PREF_CNT[@]} | CollateralErr=${collateral_err}"
   exit 0
 fi
 
 echo -e " ${C_G}✔ Node khoe ban dau bi anh huong :${C_0} ${collateral_err} (An toan tuyet doi)"
 echo -e " ${C_G}✔ Node da hoi phuc thanh cong    :${C_0} ${rec_ok} / ${#RECOVERED_TARGETS[@]}"
-echo -e " $([ $rec_fail -eq 0 ] && echo -e "${C_G}" || echo -e "${C_R}")✖ Node van 0 ESTAB sau 18s     :${C_0} ${rec_fail}"
+echo -e " $([ $rec_fail -eq 0 ] && echo -e "${C_G}" || echo -e "${C_R}")✖ Node van loi sau 18s          :${C_0} ${rec_fail}"
 
 if (( rec_fail > 0 )); then
-  echo -e "\n${C_Y}--- Cac Folder co node van 0 ESTAB sau 18s & Chan doan goc ---${C_0}"
+  echo -e "\n${C_Y}--- Cac Folder co node van loi sau 18s & Chan doan goc ---${C_0}"
   for fd in "${!FAIL_BY_DIR[@]}"; do
     echo -e "  ${C_R}[!]${C_0} ${fd} (${FAIL_BY_DIR[$fd]} node)"
   done
@@ -1042,7 +1079,7 @@ if (( rec_fail > 0 )); then
 else
   echo -e "\n${C_G}=== HOAN HAO! 100% NODE PROXY LIVE DA KET NOI & CHAY ON DINH! ===${C_0}\n"
 fi
-EOF_SMARTHEAL_V6
+EOF_SMARTHEAL_V7
 
 chmod +x /usr/local/bin/ii-smart-heal.sh
 ln -sf /usr/local/bin/ii-smart-heal.sh /usr/bin/ii-smart-heal
@@ -1065,6 +1102,7 @@ elif [ -f "$CRON_F" ]; then
       echo -e "  ${C_D}[SKIP]${C_0}  Cron ii-smart-heal.sh --cron (1h/lan) da san sang"
     fi
   else
+    [ -s "$CRON_F" ] && [ "$(tail -c1 "$CRON_F" 2>/dev/null | wc -l)" -eq 0 ] && echo "" >> "$CRON_F"
     echo "20 * * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1" >> "$CRON_F"
     chmod 644 "$CRON_F"
     echo -e "  ${C_G}[FIXED]${C_0} Da bat tu dong cuu TUN treo 24/7 trong cron (1h/lan)"
