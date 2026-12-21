@@ -40,15 +40,78 @@ if grep -qE '^nameserver[[:space:]]+127\.0\.0\.53' /etc/resolv.conf 2>/dev/null;
   echo -e "  ${C_Y}[WARN]${C_0}  /etc/resolv.conf dang dung 127.0.0.53 (systemd-resolved de drop UDP DNS)"
 fi
 
-# 1.2 /dev/net/tun & ZRAM
+# 1.2 /dev/net/tun & ZRAM ZSTD (tu tao service + tu bu linux-modules-extra neu kernel thieu zram)
 if [ ! -c /dev/net/tun ]; then
   mkdir -p /dev/net 2>/dev/null || true
   mknod /dev/net/tun c 10 200 2>/dev/null && chmod 600 /dev/net/tun 2>/dev/null || true
-  [ -c /dev/net/tun ] && echo -e "  ${C_G}[FIXED]${C_0} Da khoi phuc /dev/net/tun"
+  [ -c /dev/net/tun ] && echo -e "  ${C_G}[FIXED]${C_0} Da khoi phuc /dev/net/tun" || echo -e "  ${C_R}[LOI]${C_0}   Khong tao duoc /dev/net/tun"
+else
+  echo -e "  ${C_D}[SKIP]${C_0}  /dev/net/tun san sang"
 fi
-if ! swapon --show 2>/dev/null | grep -q zram && [ -x /usr/local/bin/ii-init-zram.sh ]; then
+
+if [ ! -x /usr/local/bin/ii-init-zram.sh ]; then
+  cat > /usr/local/bin/ii-init-zram.sh <<'EOF_ZRAM_INIT'
+#!/usr/bin/env bash
+MEM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
+ZRAM_BYTES=$(( MEM_MB * 1024 * 1024 ))
+modprobe zram num_devices=1 2>/dev/null || true
+if [[ ! -b /dev/zram0 ]] && [[ -f /sys/class/zram-control/hot_add ]]; then
+  cat /sys/class/zram-control/hot_add >/dev/null 2>&1 || true
+fi
+if [[ -b /dev/zram0 ]]; then
+  swapon --show 2>/dev/null | grep -q "/dev/zram0" && swapoff /dev/zram0 2>/dev/null || true
+  if grep -q "zstd" /sys/block/zram0/comp_algorithm 2>/dev/null; then
+    echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+  elif grep -q "lz4" /sys/block/zram0/comp_algorithm 2>/dev/null; then
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+  fi
+  echo "$ZRAM_BYTES" > /sys/block/zram0/disksize 2>/dev/null || true
+  mkswap /dev/zram0 >/dev/null 2>&1 || true
+  swapon -p 10 /dev/zram0 2>/dev/null || true
+fi
+EOF_ZRAM_INIT
+  chmod +x /usr/local/bin/ii-init-zram.sh
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ ! -f /etc/systemd/system/ii-zram.service ]; then
+  cat > /etc/systemd/system/ii-zram.service <<'EOF_ZRAM_SVC'
+[Unit]
+Description=InternetIncome ZRAM ZSTD Initializer
+DefaultDependencies=no
+After=local-fs.target
+Before=swap.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ii-init-zram.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=swap.target
+EOF_ZRAM_SVC
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable ii-zram.service 2>/dev/null || true
+fi
+
+if swapon --show 2>/dev/null | grep -q zram; then
+  echo -e "  ${C_D}[SKIP]${C_0}  ZRAM da bat san"
+else
+  if ! modprobe zram num_devices=1 2>/dev/null && command -v apt-get >/dev/null 2>&1; then
+    if apt-cache show "linux-modules-extra-$(uname -r)" >/dev/null 2>&1 || { DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && apt-cache show "linux-modules-extra-$(uname -r)" >/dev/null 2>&1; }; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o DPkg::Lock::Timeout=5 "linux-modules-extra-$(uname -r)" >/dev/null 2>&1 || true
+      modprobe zram num_devices=1 2>/dev/null || true
+    fi
+  fi
   /usr/local/bin/ii-init-zram.sh >/dev/null 2>&1 || true
-  swapon --show 2>/dev/null | grep -q zram && echo -e "  ${C_G}[FIXED]${C_0} Da kich hoat lai ZRAM"
+  if swapon --show 2>/dev/null | grep -q zram; then
+    RAM_AVAIL_MB=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+    DISK_SW_NOW=$(swapon --show=NAME,USED --bytes --noheadings 2>/dev/null | awk '$1 !~ /zram/ {s+=int($2/1048576)} END{print s+0}')
+    if (( DISK_SW_NOW > 0 && RAM_AVAIL_MB > DISK_SW_NOW + 300 )); then
+      swapoff /swapfile 2>/dev/null && swapon -p 0 /swapfile 2>/dev/null || true
+    fi
+    echo -e "  ${C_G}[FIXED]${C_0} Da kich hoat ZRAM ZSTD (Priority 10)"
+  else
+    echo -e "  ${C_Y}[WARN]${C_0}  Kernel khong ho tro ZRAM"
+  fi
 fi
 
 # 1.3 Sysctl toan dien (IP Forward + BBR + Keepalive + Anti-SlowStart + Bufferbloat + Conntrack + ARP + VM)
@@ -100,7 +163,24 @@ SYS_CHG=()
 [ -r /proc/sys/vm/vfs_cache_pressure ] && [ "$(cat /proc/sys/vm/vfs_cache_pressure)" != "100" ] && set_kv vm.vfs_cache_pressure 100 && SYS_CHG+=("vfs_cache=100")
 [ ${#SYS_CHG[@]} -gt 0 ] && echo -e "  ${C_G}[FIXED]${C_0} Sysctl: ${SYS_CHG[*]}" || echo -e "  ${C_D}[SKIP]${C_0}  Sysctl BBR/Keepalive/Conntrack/VM da chuan"
 
-# 1.4 RPS, CPU Governor & THP
+# 1.4 RPS da nhan, CPU Governor & THP
+RPS_SCRIPT="/usr/local/bin/ii-net-rps.sh"
+if [ ! -f "$RPS_SCRIPT" ] || ! grep -q "II_NET_RPS_V1" "$RPS_SCRIPT"; then
+  cat > "$RPS_SCRIPT" <<'EOF_RPS'
+#!/usr/bin/env bash
+# II_NET_RPS_V1
+CPU_CNT=$(nproc 2>/dev/null || echo 1)
+(( CPU_CNT < 2 || CPU_CNT > 31 )) && exit 0
+RPS_MASK=$(printf "%x" $(( (1 << CPU_CNT) - 1 )) 2>/dev/null || echo "f")
+MAIN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+[[ -z "$MAIN_IF" ]] && exit 0
+for f in /sys/class/net/"$MAIN_IF"/queues/rx-*/rps_cpus; do
+  [ -w "$f" ] && echo "$RPS_MASK" > "$f" 2>/dev/null || true
+done
+EOF_RPS
+  chmod +x "$RPS_SCRIPT"
+fi
+
 MAIN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
 rps_chg=0
 if (( CPU_CNT >= 2 && CPU_CNT <= 31 )) && [ -n "$MAIN_IF" ]; then
@@ -128,13 +208,26 @@ if [ -w /sys/kernel/mm/transparent_hugepage/enabled ] && ! grep -q '\[never\]' /
   echo -e "  ${C_G}[FIXED]${C_0} THP -> never"
 fi
 
-# 1.5 Khoa APT timers & don tien trinh treo
+# 1.5 Service thua, Khoa APT timers, Don rac cu, Log lon & Tien trinh treo
+STOPPED_SVCS=()
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  for svc in multipathd ModemManager snapd udisks2 accounts-daemon packagekit; do
+    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+      systemctl stop "$svc" >/dev/null 2>&1 || true; systemctl disable "$svc" >/dev/null 2>&1 || true; STOPPED_SVCS+=("$svc")
+    fi
+  done
+fi
+[ ${#STOPPED_SVCS[@]} -gt 0 ] && echo -e "  ${C_G}[FIXED]${C_0} Da tat service thua: ${STOPPED_SVCS[*]}" || echo -e "  ${C_D}[SKIP]${C_0}  Khong con service thua"
+
 APT_NEED=0
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   for u in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
     st=$(systemctl is-enabled "$u" 2>/dev/null || true); act=$(systemctl is-active "$u" 2>/dev/null || true)
     [[ "$st" == "enabled" || "$st" == "enabled-runtime" || "$st" == "static" || "$act" == "active" ]] && { APT_NEED=1; break; }
   done
+fi
+if [ -f /etc/apt/apt.conf.d/20auto-upgrades ] && grep -qE 'Unattended-Upgrade[[:space:]]+"1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
+  APT_NEED=1
 fi
 if [ "$APT_NEED" -eq 1 ]; then
   systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
@@ -145,6 +238,20 @@ if [ "$APT_NEED" -eq 1 ]; then
   echo -e "  ${C_G}[FIXED]${C_0} Da khoa apt-daily.timer & unattended-upgrades"
 else
   echo -e "  ${C_D}[SKIP]${C_0}  apt-daily.timer & unattended-upgrades da khoa"
+fi
+
+if [ -f /usr/local/bin/ii-repocket-watchdog.sh ] || [ -f /usr/local/bin/ii-restart-all.sh ] || [ -f /usr/local/bin/ii-repocket-doctor ]; then
+  rm -f /usr/local/bin/ii-repocket-watchdog.sh /usr/bin/ii-repocket-watchdog \
+        /usr/local/bin/ii-repocket-doctor /usr/bin/ii-repocket-doctor \
+        /usr/local/bin/ii-restart-all.sh 2>/dev/null || true
+  echo -e "  ${C_G}[FIXED]${C_0} Da xoa file rac cu (repocket / ii-restart-all)"
+fi
+
+BIG_LOGS=$(find /var/lib/docker/containers/ -name "*-json.log" -size +20M 2>/dev/null | wc -l)
+if [ "$BIG_LOGS" -gt 0 ]; then
+  find /var/lib/docker/containers/ -name "*-json.log" -size +20M -exec truncate -s 0 {} + 2>/dev/null || true
+  journalctl --vacuum-size=10M >/dev/null 2>&1 || true
+  echo -e "  ${C_G}[FIXED]${C_0} Da don ${BIG_LOGS} file log Docker >20MB"
 fi
 
 mapfile -t HUNG_PIDS < <(ps -eo pid=,etimes=,args= 2>/dev/null | awk '
@@ -166,11 +273,11 @@ if (( d_age > 0 && c_age > 0 )); then
   fi
 fi
 
-# 1.6 Cai dat an toan engine SMARTHEAL V7.1 (.tmp -> bash -n -> mv) + Cron 24/7
+# 1.6 Cai dat an toan engine SMARTHEAL V7.2 (.tmp -> bash -n -> mv) + Cron 24/7
 TMP_SH="/usr/local/bin/.ii-smart-heal.sh.tmp"
-cat > "$TMP_SH" <<'EOF_SMARTHEAL_V7_1'
+cat > "$TMP_SH" <<'EOF_SMARTHEAL_V7_2'
 #!/usr/bin/env bash
-# II_SMARTHEAL_V7.1 - Cron 1h + Stale-IP SYN_SENT Recovery + Multi-IP Domain Failover + Orphan Shim Clean + Missing Folder Restore
+# II_SMARTHEAL_V7.2 - Cron 1h + Backoff 30m->6h->12h + Stale-IP SYN_SENT + Multi-IP Failover + Orphan Shim Clean + Folder Restore
 set -o pipefail
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
@@ -665,7 +772,6 @@ for a in "${APP_NAMES[@]}"; do
       continue
     fi
     read -r est_cnt syn_cnt < <(count_app_states "$a" "$pid" "$parent_tun")
-    # Chi check STALE_SYN neu container co TUN (tranh bat nham container Direct/IP_Goc)
     if (( est_cnt > 0 )) && { [[ -z "$parent_tun" ]] || (( syn_cnt < 3 )); }; then
       HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
       [[ -n "$parent_tun" ]] && TUN_HAS_HEALTHY["$parent_tun"]=1
@@ -697,7 +803,7 @@ if (( ${#FIRST_PASS_SUSPECT[@]} > 0 )); then
         b1="${SUSPECT_B1[$a]:-0}"
         b2=$(read_netns_bytes "$pid")
         delta_b=$(( b2 >= b1 ? b2 - b1 : 0 ))
-        if (( delta_b >= 4096 && syn_cnt < 6 )); then
+        if (( delta_b >= 8192 )) || (( delta_b >= 4096 && syn_cnt < 6 )); then
           HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
           [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
           continue
@@ -710,6 +816,8 @@ if (( ${#FIRST_PASS_SUSPECT[@]} > 0 )); then
     [[ -n "$pt" ]] && NEED_TUN_INSPECT["$pt"]=1
   done
 fi
+
+for _ht in "${!TUN_HAS_HEALTHY[@]}"; do rm -f "${STATE_DIR}/${_ht}.fail" 2>/dev/null || true; done
 
 declare -A PROXY_STATUS=() PROXY_REASON=()
 if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
@@ -777,7 +885,6 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
       return
     fi
 
-    # Neu la IP tinh: test port TCP 1.5s truoc de loai nhanh IP chet; neu la domain: de curl tu failover nhieu IP DNS
     if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       is_ip=1
       if ! timeout 1.5 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
@@ -860,9 +967,15 @@ for a in "${CANDIDATE_APPS[@]}"; do
     fi
 
     cd_file="${STATE_DIR}/${pt}.cd"
+    fail_file="${STATE_DIR}/${pt}.fail"
     if [ -f "$cd_file" ] && tun_has_interface "$pt"; then
       cd_ts=$(<"$cd_file")
-      if [[ "$cd_ts" =~ ^[0-9]+$ ]] && (( NOW_TS - cd_ts < COOLDOWN_SEC )); then
+      f_cnt=$(cat "$fail_file" 2>/dev/null || echo 0)
+      [[ "$f_cnt" =~ ^[0-9]+$ ]] || f_cnt=0
+      eff_cd=$COOLDOWN_SEC
+      (( f_cnt == 1 )) && eff_cd=21600
+      (( f_cnt >= 2 )) && eff_cd=43200
+      if [[ "$cd_ts" =~ ^[0-9]+$ ]] && (( NOW_TS - cd_ts < eff_cd )); then
         SKIP_COOLDOWN=$((SKIP_COOLDOWN + 1))
         continue
       fi
@@ -878,7 +991,6 @@ for a in "${CANDIDATE_APPS[@]}"; do
       continue
     fi
 
-    # Neu TUN vua moi khoi dong (<600s) va tun0 van khoe (chi do App lech netns), chi restart App
     if [[ -n "${DESYNC_SET[$a]:-}" ]] && [[ -z "${STALE_SYN_SET[$a]:-}" ]] && tun_has_interface "$pt"; then
       _t_ep=$(get_epoch "$pt")
       if (( _t_ep > 0 && (NOW_TS - _t_ep) < 600 )); then
@@ -1056,22 +1168,27 @@ for r in "${RECOVERED_TARGETS[@]}"; do
       tun_live=0
     fi
   fi
+  node_ok=0
   if [[ "$rst" == "running" && "$rpid" -gt 0 && "$tun_live" -eq 1 ]] && ! is_pid_wedged "$rpid"; then
     if [[ "${r,,}" =~ ^(myst|urnetwork) ]]; then
-      rec_ok=$((rec_ok + 1))
+      node_ok=1
     else
       read -r r_est r_syn < <(count_app_states "$r" "$rpid" "$pt")
-      if (( r_est > 0 && r_syn < 4 )); then
-        rec_ok=$((rec_ok + 1))
-      else
-        rec_fail=$((rec_fail + 1))
-        fdir="${KNOWN_DIR[$r]:-${KNOWN_DIR[$pt]:-unknown}}"
-        FAIL_BY_DIR["$fdir"]=$(( ${FAIL_BY_DIR["$fdir"]:-0} + 1 ))
-        (( ${#SAMPLE_FAILS[@]} < 3 )) && [[ -n "$pt" ]] && SAMPLE_FAILS+=("$r|$pt|${V_PID[$pt]:-0}|$fdir")
+      if (( r_est > 0 )) && { [[ -z "$pt" ]] || (( r_syn < 4 )); }; then
+        node_ok=1
       fi
     fi
+  fi
+  if (( node_ok == 1 )); then
+    rec_ok=$((rec_ok + 1))
+    [[ -n "$pt" ]] && rm -f "${STATE_DIR}/${pt}.fail" 2>/dev/null || true
   else
     rec_fail=$((rec_fail + 1))
+    if [[ -n "$pt" ]]; then
+      _fc=$(cat "${STATE_DIR}/${pt}.fail" 2>/dev/null || echo 0)
+      [[ "$_fc" =~ ^[0-9]+$ ]] || _fc=0
+      echo $(( _fc + 1 )) > "${STATE_DIR}/${pt}.fail" 2>/dev/null || true
+    fi
     fdir="${KNOWN_DIR[$r]:-${KNOWN_DIR[$pt]:-unknown}}"
     FAIL_BY_DIR["$fdir"]=$(( ${FAIL_BY_DIR["$fdir"]:-0} + 1 ))
     (( ${#SAMPLE_FAILS[@]} < 3 )) && [[ -n "$pt" ]] && SAMPLE_FAILS+=("$r|$pt|${V_PID[$pt]:-0}|$fdir")
@@ -1107,7 +1224,7 @@ if (( rec_fail > 0 )); then
 else
   echo -e "\n${C_G}=== HOAN HAO! 100% NODE PROXY LIVE DA KET NOI & CHAY ON DINH! ===${C_0}\n"
 fi
-EOF_SMARTHEAL_V7_1
+EOF_SMARTHEAL_V7_2
 
 if bash -n "$TMP_SH" 2>/tmp/.ii_sh_err; then
   chmod +x "$TMP_SH"
@@ -1126,6 +1243,7 @@ if [ ! -f "$CRON_F" ] && [ -d /etc/cron.d ]; then
   cat > "$CRON_F" <<'EOF_CRON_INIT'
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+@reboot root /usr/local/bin/ii-net-rps.sh >/dev/null 2>&1
 20 * * * * root /usr/local/bin/ii-smart-heal.sh --cron >> /var/log/ii-smart-heal.log 2>&1
 EOF_CRON_INIT
   chmod 644 "$CRON_F"
