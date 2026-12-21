@@ -512,7 +512,8 @@ for a in "${ALL_NON_TUN[@]}"; do
     elif [[ -n "${TUN_BY_ID[$p]:-}" ]]; then matched_tun="${TUN_BY_ID[$p]}"; fi
   fi
 
-  adir="${KNOWN_DIR[$a]:-${KNOWN_DIR[$matched_tun]:-}}"
+  adir="${KNOWN_DIR[$a]:-}"
+[[ -z "$adir" && -n "$matched_tun" ]] && adir="${KNOWN_DIR[$matched_tun]:-}"
   if [[ -n "$adir" && -n "${BUSY_DIRS[$adir]:-}" ]]; then
     SKIP_BUSY_FOLDER=$((SKIP_BUSY_FOLDER + 1))
     continue
