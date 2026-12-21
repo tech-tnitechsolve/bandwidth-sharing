@@ -1033,11 +1033,15 @@ say " ${C_C}↻ Node Proxy SONG can cuu (Treo DNS/SYN/Lech)   :${C_0} ${#RECOVER
 
 if (( CRON_MODE == 0 )); then
   if (( ${#MISS_PREF_CNT[@]} > 0 )); then
-    echo -e "\n${C_Y}--- [MISSING FOLDER AUDIT] Phat hien Container InternetIncome mat Folder tren o dia ---${C_0}"
+    echo -e "\n${C_Y}--- [MISSING FOLDER AUDIT] Phat hien Container InternetIncome khong con Folder tren o dia ---${C_0}"
     for _p in "${!MISS_PREF_CNT[@]}"; do
-      echo -e "  ${C_Y}[!]${C_0} Prefix=${_p} | Running=${MISS_PREF_RUN[$_p]:-0}/${MISS_PREF_CNT[$_p]:-0} (ESTAB=${MISS_PREF_ESTAB[$_p]:-0}) -> ${C_C}${MISS_PREF_DIR[$_p]:-(Khong ro duong dan)}${C_0}"
+      _me="${MISS_PREF_ESTAB[$_p]:-0}"
+      if (( _me > 0 )); then
+        echo -e "  ${C_Y}[XOA NHAM?]${C_0} Prefix=${_p} | Running=${MISS_PREF_RUN[$_p]:-0}/${MISS_PREF_CNT[$_p]:-0} (${C_G}ESTAB=${_me}${C_0}) -> ${C_C}${MISS_PREF_DIR[$_p]:-(?)}${C_0} | Khoi phuc: sudo ii-smart-heal --restore-missing"
+      else
+        echo -e "  ${C_D}[SOT RÁC]${C_0}  Prefix=${_p} | Running=${MISS_PREF_RUN[$_p]:-0}/${MISS_PREF_CNT[$_p]:-0} (ESTAB=0) -> ${C_C}${MISS_PREF_DIR[$_p]:-(?)}${C_0} | Xoa gon: sudo docker rm -f \$(sudo docker ps -aq --filter name=${_p})"
+      fi
     done
-    echo -e "  ${C_G}-> Neu bi xoa nham, chay lenh sau de khoi phuc (0% gian doan): sudo ii-smart-heal --restore-missing${C_0}"
   fi
   if (( ${#TRUST_ALERTS[@]} > 0 )); then
     echo -e "\n${C_Y}--- [TRUST AUDIT] Canh bao App nhay cam can kiem tra tay (KHONG TU RESTART) ---${C_0}"
