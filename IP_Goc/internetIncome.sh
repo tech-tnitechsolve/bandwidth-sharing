@@ -54,13 +54,16 @@ earn_fm_config_file="earnfm_config.json"
 traffmonetizer_data_folder="traffmonetizerdata"
 network3_data_folder="network3-data"
 titan_data_folder="titan-data"
+idlepay_data_folder="idlepay-data"
+netyield_data_folder="netyield-data"
 ur_proxies_file="ur_proxies.txt"
 ur_data_proxies_file="$urnetwork_data_folder/data/.urnetwork/proxy"
+idlepay_proxies_file="idlepay_proxies.txt"
 process_id_file="process.pid"
-required_files=($banner_file $properties_file $firefox_profile_zipfile $restart_file $chrome_profile_zipfile)
-files_to_be_removed=($earn_fm_config_file $dns_resolver_file $container_names_file $networks_file $mysterium_file $ebesucher_file $adnade_file $adnade_containers_file $firefox_containers_file $chrome_containers_file $ur_proxies_file $ur_data_proxies_file $process_id_file)
+required_files=($properties_file)
+files_to_be_removed=($earn_fm_config_file $dns_resolver_file $container_names_file $networks_file $mysterium_file $ebesucher_file $adnade_file $adnade_containers_file $firefox_containers_file $chrome_containers_file $ur_proxies_file $ur_data_proxies_file $idlepay_proxies_file $process_id_file)
 folders_to_be_removed=($adnade_data_folder $firefox_data_folder $firefox_profile_data $earnapp_data_folder $chrome_data_folder $chrome_profile_data)
-back_up_folders=($titan_data_folder $network3_data_folder $bitping_data_folder $urnetwork_data_folder $traffmonetizer_data_folder $mysterium_data_folder)
+back_up_folders=($titan_data_folder $network3_data_folder $bitping_data_folder $urnetwork_data_folder $traffmonetizer_data_folder $mysterium_data_folder $idlepay_data_folder $netyield_data_folder)
 back_up_files=($antgain_file $earnapp_file $proxyrack_file)
 container_pulled=false
 docker_in_docker_detected=false
@@ -126,7 +129,7 @@ check_container_exists() {
     exit 1
   fi
   # Check if container exists
-  if sudo docker inspect --type container $container_name >/dev/null 2>&1; then
+  if sudo timeout 10 docker inspect --type container $container_name >/dev/null 2>&1; then
     echo -e "${RED}A container with name $container_name already exists. Exiting..${NOCOLOUR}"
     exit 1
   fi
@@ -140,7 +143,7 @@ check_container_exists() {
         continue
       fi
       # Inspect once and extract both network mode and image
-      read -r network container_image <<< $(sudo docker inspect --type container "$cname" --format '{{.HostConfig.NetworkMode}} {{.Config.Image}}' 2>/dev/null)
+      read -r network container_image <<< $(sudo timeout 10 docker inspect --type container "$cname" --format '{{.HostConfig.NetworkMode}} {{.Config.Image}}' 2>/dev/null)
       # Skip if network is not bridge
       if [ "$network" != "bridge" ]; then
         continue
@@ -150,9 +153,9 @@ check_container_exists() {
         continue
       fi
       echo -e "${YELLOW}Existing direct-connection container found: $cname (Image: $container_image). Deleting..${NOCOLOUR}"
-      sudo docker rm -f "$cname"
+      sudo timeout 15 docker rm -f "$cname" || true
       echo -e "${GREEN}Deleted container $cname successfully.${NOCOLOUR}"
-    done < <(sudo docker ps --format '{{.Names}}' | grep "^${prefix}")
+    done < <(sudo timeout 15 docker ps --format '{{.Names}}' 2>/dev/null | grep "^${prefix}")
   fi
   # Append container name to tracking file
   echo "$container_name" | tee -a "$container_names_file"
@@ -242,11 +245,13 @@ start_containers() {
       echo -e "${RED}There is a problem creating resolver file. Exiting..${NOCOLOUR}";
       exit 1;
     fi
-    sudo docker pull docker:cli
-    if sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then exit 0; else exit 1; fi"; then
-      docker_in_docker_detected=true
+    if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+      sudo docker pull docker:cli
+      if sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then exit 0; else exit 1; fi"; then
+        docker_in_docker_detected=true
+      fi
+      sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 1.1.1.1\nnameserver 1.0.0.1\nnameserver 9.9.9.9\n' > /output/$dns_resolver_file; printf 'Docker-in-Docker is detected. The script runs with limited features.\nThe files and folders are created in the same path on the host where your parent docker is installed.\n'; fi"
     fi
-    sudo docker run --rm --mount type=bind,source=$PWD,target=/output docker:cli sh -c "if [ ! -f /output/$dns_resolver_file ]; then printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 1.1.1.1\nnameserver 1.0.0.1\nnameserver 9.9.9.9\n' > /output/$dns_resolver_file; printf 'Docker-in-Docker is detected. The script runs with limited features.\nThe files and folders are created in the same path on the host where your parent docker is installed.\n'; fi"
   fi
 
   if [[ "$ENABLE_LOGS" != true ]]; then
@@ -772,7 +777,8 @@ start_containers() {
     if [ "$container_pulled" = false ]; then
       sudo docker pull --platform=linux/amd64 proxyrack/pop
     fi
-    if [ -f $proxyrack_file ] && proxyrack_uuid=$(sed "${i}q;d" $proxyrack_file);then
+    local seq_i="${i:-1}"
+    if [ -f $proxyrack_file ] && proxyrack_uuid=$(sed "${seq_i}q;d" $proxyrack_file);then
       if [[ $proxyrack_uuid ]];then
         echo $proxyrack_uuid
       else
@@ -974,7 +980,8 @@ start_containers() {
       echo -e "${RED}Unable to install uuidgen automatically. Please install it manually and try again. Exiting...${NOCOLOUR}"
       exit 1;                                                                   
     fi
-    if [ -f $antgain_file ] && antgain_uuid=$(sed "${i}q;d" $antgain_file);then
+    local seq_i="${i:-1}"
+    if [ -f $antgain_file ] && antgain_uuid=$(sed "${seq_i}q;d" $antgain_file);then
       if [[ $antgain_uuid ]];then
         echo $antgain_uuid
       else
@@ -1205,7 +1212,8 @@ start_containers() {
     fi
     mkdir -p $PWD/$earnapp_data_folder/data$i
     sudo chmod -R 777 $PWD/$earnapp_data_folder/data$i
-    if [ -f $earnapp_file ] && uuid=$(sed "${i}q;d" $earnapp_file | grep -o 'https[^[:space:]]*'| sed 's/https:\/\/earnapp.com\/r\///g');then
+    local seq_i="${i:-1}"
+    if [ -f $earnapp_file ] && uuid=$(sed "${seq_i}q;d" $earnapp_file | grep -o 'https[^[:space:]]*'| sed 's/https:\/\/earnapp.com\/r\///g');then
       if [[ $uuid ]];then
         echo $uuid
       else
@@ -1229,6 +1237,94 @@ start_containers() {
   else
     if [[ "$container_pulled" == false && "$ENABLE_LOGS" == true ]]; then
       echo -e "${RED}Earnapp is not enabled. Ignoring Earnapp..${NOCOLOUR}"
+    fi
+  fi
+
+  # Starting IdlePay container
+  if [[ -n "${IDLEPAY_KEY:-}" ]]; then
+    if [ "$container_pulled" = false ]; then
+      sudo docker pull ghcr.io/idlepay/idlepay:latest
+    fi
+    if [[ "${IDLEPAY_PROXY_MODE:-}" == true && "${USE_PROXIES:-}" == true ]]; then
+      if [ "$container_pulled" = false ]; then
+        echo -e "${YELLOW}Starting IdlePay container..${NOCOLOUR}"
+        if [ ! -f "$proxies_file" ]; then
+          echo -e "${RED}Proxies file $proxies_file does not exist. Exiting..${NOCOLOUR}"
+          exit 1
+        fi
+        : > "$idlepay_proxies_file"
+        while IFS= read -r line || [[ -n "$line" ]]; do
+          line=$(echo "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          [[ -z "$line" || "$line" == \#* ]] && continue
+          if [[ "$line" == http://* || "$line" == socks5://* ]]; then
+            echo "${line#*://}" >> "$idlepay_proxies_file"
+          else
+            echo -e "${YELLOW}Skipping proxy with unsupported protocol '${line%%://*}' for IdlePay (only http and socks5 are supported).${NOCOLOUR}"
+          fi
+        done < "$proxies_file"
+        if [ ! -s "$idlepay_proxies_file" ]; then
+          echo -e "${RED}No http or socks5 proxies found in $proxies_file for IdlePay. Exiting..${NOCOLOUR}"
+          exit 1
+        fi
+        mkdir -p "$PWD/$idlepay_data_folder/data-proxy"
+        sudo chmod -R 777 "$PWD/$idlepay_data_folder/data-proxy"
+        check_container_exists "idlepay$UNIQUE_ID$i"
+        if CONTAINER_ID=$(sudo docker run -d --name "idlepay$UNIQUE_ID$i" --restart=always $LOGS_PARAM $DNS_VOLUME --mount type=bind,source="$PWD/$idlepay_data_folder/data-proxy",target=/etc/idlepay --mount type=bind,source="$PWD/$idlepay_proxies_file",target=/proxies.txt,readonly --hostname "$DEVICE_NAME$i" -e IDLEPAY_KEY="$IDLEPAY_KEY" -e IDLEPAY_DIRECT=off ghcr.io/idlepay/idlepay:latest); then
+          echo -e "${GREEN}Container idlepay$UNIQUE_ID$i started successfully.${NOCOLOUR}"
+        else
+          echo -e "${RED}Failed to start container for IdlePay. Exiting..${NOCOLOUR}"
+          exit 1
+        fi
+      fi
+    else
+      echo -e "${YELLOW}Starting IdlePay container..${NOCOLOUR}"
+      mkdir -p "$PWD/$idlepay_data_folder/data$i"
+      sudo chmod -R 777 "$PWD/$idlepay_data_folder/data$i"
+      local IDLEPAY_HOST_PARAM=()
+      if [[ -z "$proxy" ]]; then
+        IDLEPAY_HOST_PARAM=(--hostname "$DEVICE_NAME$i")
+      fi
+      check_container_exists "idlepay$UNIQUE_ID$i"
+      if CONTAINER_ID=$(sudo docker run -d --name "idlepay$UNIQUE_ID$i" "${IDLEPAY_HOST_PARAM[@]}" --restart=always $LOGS_PARAM $DNS_VOLUME $NETWORK_TUN --mount type=bind,source="$PWD/$idlepay_data_folder/data$i",target=/etc/idlepay -e IDLEPAY_KEY="$IDLEPAY_KEY" ghcr.io/idlepay/idlepay:latest); then
+        echo -e "${GREEN}Container idlepay$UNIQUE_ID$i started successfully.${NOCOLOUR}"
+      else
+        echo -e "${RED}Failed to start container for IdlePay. Exiting..${NOCOLOUR}"
+        exit 1
+      fi
+    fi
+  else
+    if [[ "$container_pulled" == false && "$ENABLE_LOGS" == true ]]; then
+      echo -e "${RED}IdlePay key is not configured. Ignoring IdlePay..${NOCOLOUR}"
+    fi
+  fi
+
+  # Starting NetYield container (UID/GID 10001:10001 -> /var/lib/netyield)
+  if [[ -n "${NETYIELD_API_KEY:-}" ]]; then
+    if [[ "$CPU_ARCH" != "x86_64" && "$CPU_ARCH" != "amd64" && "$CPU_ARCH" != "aarch64" && "$CPU_ARCH" != "arm64" ]]; then
+      echo -e "${YELLOW}NetYield only supports amd64 and arm64 architectures (current: $CPU_ARCH). Ignoring NetYield..${NOCOLOUR}"
+    else
+      echo -e "${YELLOW}Starting NetYield container..${NOCOLOUR}"
+      if [ "$container_pulled" = false ]; then
+        sudo docker pull netyield/peer-client:latest
+      fi
+      mkdir -p "$PWD/$netyield_data_folder/data$i"
+      sudo chown -R 10001:10001 "$PWD/$netyield_data_folder/data$i" 2>/dev/null || true
+      sudo chmod -R 777 "$PWD/$netyield_data_folder/data$i"
+      local NY_HOST_PARAM=()
+      if [[ -z "$proxy" ]]; then
+        NY_HOST_PARAM=(--hostname "$DEVICE_NAME$i")
+      fi
+      check_container_exists "netyield$UNIQUE_ID$i"
+      if CONTAINER_ID=$(sudo docker run -d --name "netyield$UNIQUE_ID$i" "${NY_HOST_PARAM[@]}" --restart=always $LOGS_PARAM $DNS_VOLUME $NETWORK_TUN --mount type=bind,source="$PWD/$netyield_data_folder/data$i",target=/var/lib/netyield -e NETYIELD_API_KEY="$NETYIELD_API_KEY" netyield/peer-client:latest); then
+        echo -e "${GREEN}Container netyield$UNIQUE_ID$i started successfully.${NOCOLOUR}"
+      else
+        echo -e "${RED}Failed to start container for NetYield. Exiting..${NOCOLOUR}"
+        exit 1
+      fi
+    fi
+  else
+    if [[ "$container_pulled" == false && "$ENABLE_LOGS" == true ]]; then
+      echo -e "${RED}NetYield API key is not configured. Ignoring NetYield..${NOCOLOUR}"
     fi
   fi
 
@@ -1275,6 +1371,13 @@ if [[ "$1" == "--start" ]]; then
     fi
   done
 
+  if [ -f "$process_id_file" ]; then
+    OLD_PID=$(cat "$process_id_file" 2>/dev/null)
+    if ! ps -p "$OLD_PID" > /dev/null 2>&1; then
+      rm -f "$process_id_file"
+    fi
+  fi
+
   for file in "${files_to_be_removed[@]}"; do
     if [ -f "$file" ]; then
       echo -e "${RED}File $file still exists, there might be containers still running. Please stop them and delete before running the script. Exiting..${NOCOLOUR}"
@@ -1295,6 +1398,7 @@ if [[ "$1" == "--start" ]]; then
 
   # Remove special characters ^M from properties file
   sed -i 's/\r//g' $properties_file
+  sed -i 's/^[ \t]*//;s/[ \t]*$//' $properties_file
 
   # CPU architecture to get docker images
   CPU_ARCH=`uname -m`
@@ -1302,25 +1406,21 @@ if [[ "$1" == "--start" ]]; then
   # Write current PID to file
   echo "$$" > $process_id_file
 
-  # Read the properties file and export variables to the current shell
-  while IFS= read -r line; do
-    # Ignore lines that start with #
-    if [[ $line != '#'* ]]; then
-        # Split the line at the first occurrence of =
-        key="${line%%=*}"
-        value="${line#*=}"
-        # Trim leading and trailing whitespace from key and value
-        key="${key%"${key##*[![:space:]]}"}"
-        value="${value%"${value##*[![:space:]]}"}"
-        # Ignore lines without a value after =
-        if [[ -n $value ]]; then
-            # Replace variables with their values
-            value=$(eval "echo $value")
-            # Export the key-value pairs as variables
-            export "$key"="$value"
-        fi
+  # Read properties safely (NO EVAL)
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=$(echo "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [[ -z "$line" || "$line" == \#* || "$line" != *"="* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key=$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    value=$(echo "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    if [[ "$value" =~ ^[\'\"](.*)[\'\"]$ ]]; then
+      value="${BASH_REMATCH[1]}"
     fi
-  done < $properties_file
+    if [[ -n "$key" ]]; then
+      export "$key"="$value"
+    fi
+  done < "$properties_file"
 
   # Setting Device name
   if [[ ! $DEVICE_NAME ]]; then
@@ -1391,22 +1491,43 @@ if [[ "$1" == "--delete" ]]; then
     fi
   fi
 
-  # Delete containers by container names
+  # Delete containers by container names (App truoc -> TUN sau, batch + timeout + auto unwedge shim)
   if [ -f "$container_names_file" ]; then
-    for i in `cat $container_names_file`; do
-      sudo docker rm -f $i
-    done
-    # Delete the container file
-    rm $container_names_file
+    sed -i 's/\r$//' "$container_names_file"
+    mapfile -t _app_cnames < <(awk 'NF && $1 !~ /^(tun|gluetun)/ {print $1}' "$container_names_file")
+    mapfile -t _net_cnames < <(awk 'NF && $1 ~ /^(tun|gluetun)/ {print $1}' "$container_names_file")
+    _rm_batch_safe() {
+      local -a _list=("$@")
+      local _idx _rc _c _fcid
+      for (( _idx=0; _idx<${#_list[@]}; _idx+=25 )); do
+        local -a _batch=("${_list[@]:_idx:25}")
+        sudo timeout 45 docker rm -f "${_batch[@]}"
+        _rc=$?
+        if [ "$_rc" -eq 124 ]; then
+          echo -e "${YELLOW}Batch timeout -> chuyen sang xoa le + tu go shim neu treo...${NOCOLOUR}"
+          for _c in "${_batch[@]}"; do
+            sudo timeout 10 docker rm -f "$_c" && continue
+            _fcid=$(sudo timeout 5 docker ps -aq --no-trunc --filter "name=^/${_c}$" 2>/dev/null | head -n1)
+            if [[ ${#_fcid} -eq 64 ]]; then
+              sudo bash -c 'p="/run/containerd/io.containerd.runtime.v2.task/moby/$1/init.pid"; [ -r "$p" ] && k=$(<"$p") && [[ "$k" =~ ^[0-9]+$ ]] && kill -9 "$k" 2>/dev/null || true; pkill -9 -f "containerd-shim.*$1" 2>/dev/null || true' _ "$_fcid"
+              sleep 2
+            fi
+            sudo timeout 10 docker rm -f "$_c" || echo -e "${RED}Bo qua container bi treo: $_c${NOCOLOUR}"
+          done
+        fi
+      done
+    }
+    (( ${#_app_cnames[@]} > 0 )) && _rm_batch_safe "${_app_cnames[@]}"
+    (( ${#_net_cnames[@]} > 0 )) && _rm_batch_safe "${_net_cnames[@]}"
+    rm -f "$container_names_file"
   fi
 
   # Delete networks
   if [ -f "$networks_file" ]; then
     for i in `cat $networks_file`; do
-      sudo docker network rm $i
+      sudo timeout 10 docker network rm $i || true
     done
-    # Delete network file
-    rm $networks_file
+    rm -f $networks_file
   fi
 
   # Delete files
@@ -1416,8 +1537,9 @@ if [[ "$1" == "--delete" ]]; then
     fi
   done
 
-  # Delete files for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${files_to_be_removed[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    sudo timeout 30 docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${files_to_be_removed[@]}" || true
+  fi
 
   # Delete folders
   folders_to_be_removed+=("${files_to_be_removed[@]}")
@@ -1427,32 +1549,38 @@ if [[ "$1" == "--delete" ]]; then
     fi
   done
 
-  # Delete folders for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${folders_to_be_removed[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    sudo timeout 30 docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${folders_to_be_removed[@]}" || true
+  fi
 
-  # Delete stale containers using deleted parent network (network_mode: container:<parent> where parent no longer exists)
+  # Delete stale containers safely (chunked + timeout)
   echo -e "${YELLOW}Checking for stale containers...${NOCOLOUR}"
   declare -A existing
-  declare -A container_data  # cid -> "name status netmode image"
+  declare -A container_data
   stale_cids=()
-  # Single docker inspect call — add --type container to skip images/networks
-  while read -r cid cname status netmode image; do
-    cname="${cname#/}"
-    existing["$cid"]=1
-    existing["$cname"]=1
-    container_data["$cid"]="$cname $status $netmode $image"
-  done < <(sudo docker inspect --type container $(sudo docker ps -aq) --format '{{.Id}} {{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}} {{.Config.Image}}' 2>/dev/null)
-
-  # Single pass — identify stale containers first, no deletion yet
-  for cid in "${!container_data[@]}"; do
-    read -r cname status netmode image <<< "${container_data[$cid]}"
-    # Only process containers with network mode referencing another container
-    [[ "$netmode" != container:* ]] && continue
-    parent="${netmode#container:}"
-    if [[ -z "${existing[$parent]}" ]]; then
-      stale_cids+=("$cid")
+  if _dps_all=$(sudo timeout 20 docker ps -a --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null); then
+    while read -r cid cname; do
+      [[ -z "$cid" ]] && continue
+      cname="${cname#/}"
+      existing["$cid"]=1
+      existing["$cname"]=1
+    done <<< "$_dps_all"
+    if [ ${#existing[@]} -gt 0 ]; then
+      while read -r cid cname status netmode image; do
+        [[ -z "$cid" ]] && continue
+        cname="${cname#/}"
+        container_data["$cid"]="$cname $status $netmode $image"
+      done < <(sudo timeout 20 docker ps -aq --no-trunc 2>/dev/null | xargs -r -n 50 sudo timeout 15 docker inspect --type container --format '{{.Id}} {{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}} {{.Config.Image}}' 2>/dev/null)
+      for cid in "${!container_data[@]}"; do
+        read -r cname status netmode image <<< "${container_data[$cid]}"
+        [[ "$netmode" != container:* ]] && continue
+        parent="${netmode#container:}"
+        if [[ -z "${existing[$parent]}" ]]; then
+          stale_cids+=("$cid")
+        fi
+      done
     fi
-  done
+  fi
 
   if [ ${#stale_cids[@]} -eq 0 ]; then
     echo -e "${GREEN}No stale containers found.${NOCOLOUR}"
@@ -1460,9 +1588,7 @@ if [[ "$1" == "--delete" ]]; then
     echo -e "${YELLOW}The following stale containers were found (parent network container no longer exists):${NOCOLOUR}"
     for cid in "${stale_cids[@]}"; do
       read -r cname status netmode image <<< "${container_data[$cid]}"
-      echo -e "${YELLOW}  Name:${NOCOLOUR} $cname (${status})"
-      echo -e "${YELLOW}  Network Mode:${NOCOLOUR} $netmode"
-      echo -e "${YELLOW}  Image:${NOCOLOUR} $image"
+      echo -e "${YELLOW}  Name:${NOCOLOUR} $cname (${status}) | ${netmode}"
     done
     echo -e "${YELLOW}Do you want to delete these stale containers? (yes/no)${NOCOLOUR}"
     read -r -t 60 CHOICE </dev/tty
@@ -1471,22 +1597,39 @@ if [[ "$1" == "--delete" ]]; then
     else
       case "$CHOICE" in
         yes|y|Y)
-          echo -e "${YELLOW}Deleting stale containers. This may take a few minutes...${NOCOLOUR}"
           for cid in "${stale_cids[@]}"; do
             read -r cname status netmode image <<< "${container_data[$cid]}"
             echo -e "${YELLOW}Removing stale container:${NOCOLOUR} $cname ($status)"
-            sudo docker rm -f "$cname"
+            sudo timeout 15 docker rm -f "$cname" || true
           done
           echo -e "${GREEN}Stale container deletion completed successfully.${NOCOLOUR}"
           ;;
-        no|n|N)
-          echo -e "${YELLOW}Skipping stale container deletion.${NOCOLOUR}"
-          ;;
         *)
-          echo -e "${RED}Invalid response. Skipping stale container deletion.${NOCOLOUR}"
+          echo -e "${YELLOW}Skipping stale container deletion.${NOCOLOUR}"
           ;;
       esac
     fi
+  fi
+  exit 0
+fi
+
+# Stop & Restart containers
+if [[ "$1" == "--stop" ]]; then
+  echo -e "\n\nStopping Containers.."
+  if [ -f "$container_names_file" ]; then
+    sed -i 's/\r$//' "$container_names_file"
+    awk 'NF{print $1}' "$container_names_file" | xargs -r -n 25 sudo timeout 60 docker stop || true
+  fi
+  exit 0
+fi
+
+if [[ "$1" == "--restart" ]]; then
+  echo -e "\n\nRestarting Containers.."
+  if [ -f "$container_names_file" ]; then
+    sed -i 's/\r$//' "$container_names_file"
+    awk 'NF && $1 ~ /^(tun|gluetun)/ {print $1}' "$container_names_file" | xargs -r -n 25 sudo timeout 60 docker restart || true
+    sleep 2
+    awk 'NF && $1 !~ /^(tun|gluetun)/ {print $1}' "$container_names_file" | xargs -r -n 25 sudo timeout 60 docker restart || true
   fi
   exit 0
 fi
@@ -1522,8 +1665,9 @@ if [[ "$1" == "--deleteBackup" ]]; then
     fi
   done
 
-  # Delete backup files for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${back_up_files[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    sudo timeout 30 docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for file in "$@"; do if [ -f "/output/$file" ]; then rm "/output/$file"; fi; done' sh "${back_up_files[@]}" || true
+  fi
 
   # Delete backup folders
   back_up_folders+=("${back_up_files[@]}")
@@ -1533,8 +1677,9 @@ if [[ "$1" == "--deleteBackup" ]]; then
     fi
   done
 
-  # Delete backup folders for Docker-in-Docker
-  sudo docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${back_up_folders[@]}"
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+    sudo timeout 30 docker run --rm --mount type=bind,source="$PWD",target=/output docker:cli sh -c 'for folder in "$@"; do if [ -d "/output/$folder" ]; then rm -rf "/output/$folder"; fi; done' sh "${back_up_folders[@]}" || true
+  fi
   exit 0
 fi
 
