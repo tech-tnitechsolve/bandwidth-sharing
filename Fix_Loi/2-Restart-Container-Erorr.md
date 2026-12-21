@@ -166,10 +166,11 @@ if (( d_age > 0 && c_age > 0 )); then
   fi
 fi
 
-# 1.6 Cai dat engine SMARTHEAL V7 (Orphan Shim + Stale-IP SYN_SENT Recovery + Missing Folder Restore)
-cat > /usr/local/bin/ii-smart-heal.sh <<'EOF_SMARTHEAL_V7'
+# 1.6 Cai dat an toan engine SMARTHEAL V7.1 (.tmp -> bash -n -> mv) + Cron 24/7
+TMP_SH="/usr/local/bin/.ii-smart-heal.sh.tmp"
+cat > "$TMP_SH" <<'EOF_SMARTHEAL_V7_1'
 #!/usr/bin/env bash
-# II_SMARTHEAL_V7 - Unattended Cron 1h + Stale-IP SYN_SENT Recovery + Orphan Shim Clean + Missing Folder Audit/Restore
+# II_SMARTHEAL_V7.1 - Cron 1h + Stale-IP SYN_SENT Recovery + Multi-IP Domain Failover + Orphan Shim Clean + Missing Folder Restore
 set -o pipefail
 renice -n 19 -p $$ >/dev/null 2>&1 || true
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1 || true
@@ -384,7 +385,6 @@ read_netns_bytes() {
   ' "/proc/${pid}/net/dev" 2>/dev/null || echo 0
 }
 
-# Tra ve "<ESTAB> <SYN_SENT>" trong 1 luot doc /proc
 count_netns_states() {
   local pid="${1:-0}" files=()
   (( pid > 0 )) || { echo "0 0"; return; }
@@ -614,7 +614,7 @@ get_epoch() {
 
 HEALTHY_BEFORE=0; SKIP_GUARD=0; SKIP_NEW=0; SKIP_COOLDOWN=0; DESYNC_COUNT=0; STALE_SYN_COUNT=0
 FIRST_PASS_SUSPECT=(); CANDIDATE_APPS=(); TRUST_ALERTS=()
-declare -A HEALTHY_BEFORE_SET=() TUN_HAS_HEALTHY=() TUN_HAS_SENSITIVE_RUNNING=() NEED_TUN_INSPECT=() SUSPECT_B1=() STALE_SYN_SET=()
+declare -A HEALTHY_BEFORE_SET=() TUN_HAS_HEALTHY=() TUN_HAS_SENSITIVE_RUNNING=() NEED_TUN_INSPECT=() SUSPECT_B1=() STALE_SYN_SET=() DESYNC_SET=()
 
 for a in "${APP_NAMES[@]}"; do
   st="${C_ST[$a]:-}"; pid="${C_PID[$a]:-0}"; img="${C_IMG[$a]:-}"; rpol="${C_RPOL[$a]:-}"
@@ -649,6 +649,7 @@ for a in "${APP_NAMES[@]}"; do
     t_ts=$(get_epoch "$parent_tun")
     if (( t_ts > 0 && a_ts > 0 && t_ts > a_ts + 5 )); then
       DESYNC_COUNT=$((DESYNC_COUNT + 1))
+      DESYNC_SET["$a"]=1
       CANDIDATE_APPS+=("$a"); NEED_TUN_INSPECT["$parent_tun"]=1
       continue
     fi
@@ -664,12 +665,13 @@ for a in "${APP_NAMES[@]}"; do
       continue
     fi
     read -r est_cnt syn_cnt < <(count_app_states "$a" "$pid" "$parent_tun")
-    if (( est_cnt > 0 && syn_cnt < 3 )); then
+    # Chi check STALE_SYN neu container co TUN (tranh bat nham container Direct/IP_Goc)
+    if (( est_cnt > 0 )) && { [[ -z "$parent_tun" ]] || (( syn_cnt < 3 )); }; then
       HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
       [[ -n "$parent_tun" ]] && TUN_HAS_HEALTHY["$parent_tun"]=1
       continue
     fi
-    if (( est_cnt > 0 && syn_cnt >= 3 )); then
+    if [[ -n "$parent_tun" ]] && (( est_cnt > 0 && syn_cnt >= 3 )); then
       SUSPECT_B1["$a"]=$(read_netns_bytes "$pid")
     fi
     FIRST_PASS_SUSPECT+=("$a")
@@ -687,7 +689,7 @@ if (( ${#FIRST_PASS_SUSPECT[@]} > 0 )); then
     if (( pid > 0 )) && ! is_pid_wedged "$pid"; then
       read -r est_cnt syn_cnt < <(count_app_states "$a" "$pid" "$pt")
       if (( est_cnt > 0 )); then
-        if (( syn_cnt < 3 )); then
+        if [[ -z "$pt" ]] || (( syn_cnt < 3 )); then
           HEALTHY_BEFORE=$((HEALTHY_BEFORE + 1)); HEALTHY_BEFORE_SET["$a"]=1
           [[ -n "$pt" ]] && TUN_HAS_HEALTHY["$pt"]=1
           continue
@@ -766,13 +768,22 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
 
   check_one_proxy() {
     local idx="$1" pr="$2" out_f="$3"
-    local hp p h pr_test http_code rc st="0" rsn=""
+    local hp p h pr_test http_code rc st="0" rsn="" is_ip=0
     hp="${pr#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"
     p="${hp##*:}"; h="${hp%:*}"; h="${h#[}"; h="${h%]}"
 
-    if [[ -z "$h" || ! "$p" =~ ^[0-9]+$ ]] || ! timeout 1.5 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
-      printf '%s\t%s\t%s\n' "$pr" "0" "Port Proxy DONG/Timeout ($h:$p)" > "$out_f"
+    if [[ -z "$h" || ! "$p" =~ ^[0-9]+$ ]]; then
+      printf '%s\t%s\t%s\n' "$pr" "0" "Proxy sai dinh dang ($pr)" > "$out_f"
       return
+    fi
+
+    # Neu la IP tinh: test port TCP 1.5s truoc de loai nhanh IP chet; neu la domain: de curl tu failover nhieu IP DNS
+    if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      is_ip=1
+      if ! timeout 1.5 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
+        printf '%s\t%s\t%s\n' "$pr" "0" "Port Proxy DONG/Timeout ($h:$p)" > "$out_f"
+        return
+      fi
     fi
 
     if [[ "$pr" == *"@"* && "$pr" =~ ^(http|https|socks4|socks4a|socks5|socks5h):// ]] && command -v curl >/dev/null 2>&1; then
@@ -789,13 +800,19 @@ if (( ${#NEED_TUN_INSPECT[@]} > 0 )); then
         case "$rc" in
           97) rsn="Tu choi Auth/Het Data (SOCKS5 rc=97)" ;;
           56) rsn="Loi Proxy HTTP/407 (rc=56)" ;;
-          28) rsn="Port MO nhung Proxy treo/timeout ($h:$p)" ;;
+          28)
+            if (( is_ip == 1 )); then rsn="Port MO nhung Proxy treo/timeout ($h:$p)"
+            else rsn="Proxy Domain Timeout ($h:$p)"; fi ;;
           7)  rsn="Port DONG / Refused ($h:$p)" ;;
           *)  [[ "$http_code" == "407" ]] && rsn="Sai Auth/Het Han (HTTP 407)" || rsn="Proxy loi (rc=${rc}, http=${http_code})" ;;
         esac
       fi
     else
-      st="1"; rsn="PORT_OPEN"
+      if (( is_ip == 1 )) || timeout 2 bash -c "cat < /dev/null > /dev/tcp/$h/$p" 2>/dev/null; then
+        st="1"; rsn="PORT_OPEN"
+      else
+        st="0"; rsn="Port Proxy DONG/Timeout ($h:$p)"
+      fi
     fi
     printf '%s\t%s\t%s\n' "$pr" "$st" "$rsn" > "$out_f"
   }
@@ -859,6 +876,17 @@ for a in "${CANDIDATE_APPS[@]}"; do
         SKIP_GUARD=$((SKIP_GUARD + 1))
       fi
       continue
+    fi
+
+    # Neu TUN vua moi khoi dong (<600s) va tun0 van khoe (chi do App lech netns), chi restart App
+    if [[ -n "${DESYNC_SET[$a]:-}" ]] && [[ -z "${STALE_SYN_SET[$a]:-}" ]] && tun_has_interface "$pt"; then
+      _t_ep=$(get_epoch "$pt")
+      if (( _t_ep > 0 && (NOW_TS - _t_ep) < 600 )); then
+        if [[ -z "${APPS_ONLY_SET[$a]:-}" && -z "${APPS_AFTER_TUN_SET[$a]:-}" ]]; then
+          APPS_ONLY_SET["$a"]=1; APPS_ONLY+=("$a"); RECOVERED_TARGETS+=("$a")
+        fi
+        continue
+      fi
     fi
 
     if ! tun_has_interface "$pt" || [[ -z "${TUN_HAS_HEALTHY[$pt]:-}" ]] || [[ -n "${STALE_SYN_SET[$a]:-}" ]]; then
@@ -1079,10 +1107,19 @@ if (( rec_fail > 0 )); then
 else
   echo -e "\n${C_G}=== HOAN HAO! 100% NODE PROXY LIVE DA KET NOI & CHAY ON DINH! ===${C_0}\n"
 fi
-EOF_SMARTHEAL_V7
+EOF_SMARTHEAL_V7_1
 
-chmod +x /usr/local/bin/ii-smart-heal.sh
-ln -sf /usr/local/bin/ii-smart-heal.sh /usr/bin/ii-smart-heal
+if bash -n "$TMP_SH" 2>/tmp/.ii_sh_err; then
+  chmod +x "$TMP_SH"
+  mv -f "$TMP_SH" /usr/local/bin/ii-smart-heal.sh
+  ln -sf /usr/local/bin/ii-smart-heal.sh /usr/bin/ii-smart-heal
+else
+  echo -e "${C_R}[XX] Loi cu phap khi tao ii-smart-heal.sh -> Giu nguyen ban cu!${C_0}"
+  cat /tmp/.ii_sh_err 2>/dev/null || true
+  rm -f "$TMP_SH" /tmp/.ii_sh_err
+  exit 1
+fi
+rm -f /tmp/.ii_sh_err
 
 CRON_F="/etc/cron.d/internetincome"
 if [ ! -f "$CRON_F" ] && [ -d /etc/cron.d ]; then
