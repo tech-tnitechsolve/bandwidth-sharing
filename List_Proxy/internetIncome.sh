@@ -2448,21 +2448,34 @@ if [[ "$1" == "--delete" ]]; then
     fi
   fi
 
-  # Delete containers by container names (batch + timeout tranh treo)
+  # Delete containers by container names (App truoc -> TUN sau, batch + timeout + auto unwedge shim)
   if [ -f "$container_names_file" ]; then
     sed -i 's/\r$//' "$container_names_file"
-    mapfile -t _cnames < <(awk 'NF{print $1}' "$container_names_file")
-    for (( _idx=0; _idx<${#_cnames[@]}; _idx+=25 )); do
-      _batch=("${_cnames[@]:_idx:25}")
-      sudo timeout 45 docker rm -f "${_batch[@]}"
-      _rc=$?
-      if [ "$_rc" -eq 124 ]; then
-        echo -e "${YELLOW}Batch timeout -> chuyen sang xoa le tung container...${NOCOLOUR}"
-        for _c in "${_batch[@]}"; do
-          sudo timeout 10 docker rm -f "$_c" || echo -e "${RED}Bo qua container bi treo: $_c${NOCOLOUR}"
-        done
-      fi
-    done
+    mapfile -t _app_cnames < <(awk 'NF && $1 !~ /^(tun|gluetun)/ {print $1}' "$container_names_file")
+    mapfile -t _net_cnames < <(awk 'NF && $1 ~ /^(tun|gluetun)/ {print $1}' "$container_names_file")
+    _rm_batch_safe() {
+      local -a _list=("$@")
+      local _idx _rc _c _fcid
+      for (( _idx=0; _idx<${#_list[@]}; _idx+=25 )); do
+        local -a _batch=("${_list[@]:_idx:25}")
+        sudo timeout 45 docker rm -f "${_batch[@]}"
+        _rc=$?
+        if [ "$_rc" -eq 124 ]; then
+          echo -e "${YELLOW}Batch timeout -> chuyen sang xoa le + tu go shim neu treo...${NOCOLOUR}"
+          for _c in "${_batch[@]}"; do
+            sudo timeout 10 docker rm -f "$_c" && continue
+            _fcid=$(sudo timeout 5 docker ps -aq --no-trunc --filter "name=^/${_c}$" 2>/dev/null | head -n1)
+            if [[ ${#_fcid} -eq 64 ]]; then
+              sudo bash -c 'p="/run/containerd/io.containerd.runtime.v2.task/moby/$1/init.pid"; [ -r "$p" ] && k=$(<"$p") && [[ "$k" =~ ^[0-9]+$ ]] && kill -9 "$k" 2>/dev/null || true; pkill -9 -f "containerd-shim.*$1" 2>/dev/null || true' _ "$_fcid"
+              sleep 2
+            fi
+            sudo timeout 10 docker rm -f "$_c" || echo -e "${RED}Bo qua container bi treo: $_c${NOCOLOUR}"
+          done
+        fi
+      done
+    }
+    (( ${#_app_cnames[@]} > 0 )) && _rm_batch_safe "${_app_cnames[@]}"
+    (( ${#_net_cnames[@]} > 0 )) && _rm_batch_safe "${_net_cnames[@]}"
     rm -f "$container_names_file"
   fi
 
